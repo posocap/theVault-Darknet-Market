@@ -36,6 +36,7 @@ Route::middleware(['auth'])->namespace('App\\Http\\Controllers')->group(function
 
 // Main routes
 Route::get('/', [IndexController::class, 'home'])->name('home');
+Route::get('/sitemap.xml', [\App\Http\Controllers\SitemapController::class, 'index'])->name('sitemap');
 Route::get('/category/{category}', [IndexController::class, 'category'])->name('category.show');
 Route::get('/login', [IndexController::class, 'login'])->name('login');
 Route::get('setview/{list}', [IndexController::class, 'setView'])->name('setview');
