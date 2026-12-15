@@ -1,0 +1,16 @@
+#!/sbin/openrc-run
+# onionlab diagnostics hidden service (OpenRC, e.g. Alpine)
+
+name="onionlab"
+description="onionlab diagnostics hidden service"
+command="/usr/bin/python3"
+command_args="/usr/local/lib/onionlab/hs-app.py"
+command_background="yes"
+pidfile="/run/onionlab.pid"
+output_log="/var/log/onionlab-app.log"
+error_log="/var/log/onionlab-app.log"
+
+depend() {
+  need tor
+  after tor
+}

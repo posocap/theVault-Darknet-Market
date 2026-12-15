@@ -1,0 +1,7 @@
+[Unit]
+Description=onionlab watchdog health check
+After=tor.service onionlab.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/onionlab/watchdog.sh

@@ -1,0 +1,11 @@
+[Unit]
+Description=Run onionlab watchdog periodically
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=10min
+AccuracySec=1min
+Unit=onionlab-watchdog.service
+
+[Install]
+WantedBy=timers.target
