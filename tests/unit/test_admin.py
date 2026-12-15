@@ -250,3 +250,28 @@ class WizardTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BridgeSelectionTest(unittest.TestCase):
+    def test_mix_of_types_fastest_first_and_exclusions(self):
+        from onionlab_admin import bridges
+        fpr = "A" * 40
+        obfs = ["obfs4 192.0.2.%d:443 %s cert=%s iat-mode=0" % (i, fpr, "c" * 70) for i in range(1, 6)]
+        web = ["webtunnel [2001:db8::%d]:443 %s url=https://w%d.example/p ver=0.0.1" % (i, fpr, i)
+               for i in range(1, 3)]
+        lines = [l for l in obfs + web if bridges.parse_line(l)]
+        self.assertEqual(len(lines), 7)
+        speed = {"192.0.2.1": None, "192.0.2.2": 0.5, "192.0.2.3": 0.1, "192.0.2.4": 0.2,
+                 "192.0.2.5": 0.3}
+        orig = (bridges.pt_binary, bridges.fetch, bridges.latency)
+        bridges.pt_binary = lambda: ("/usr/bin/lyrebird", ["obfs4", "webtunnel"])
+        bridges.fetch = lambda t: lines
+        bridges.latency = lambda p, timeout=10.0: speed.get(p[1], 0.4)
+        try:
+            chosen = bridges.select("auto", [], exclude=[bridges.key(obfs[2])])
+        finally:
+            bridges.pt_binary, bridges.fetch, bridges.latency = orig
+        self.assertEqual(len(chosen), bridges.MAX_BRIDGES)
+        self.assertTrue(chosen[0].startswith("obfs4 192.0.2.4"))   # fastest left after exclusion
+        self.assertEqual(sum(l.startswith("webtunnel") for l in chosen), 2)  # both types used
+        self.assertFalse(any("192.0.2.1:" in l or "192.0.2.3:" in l for l in chosen))

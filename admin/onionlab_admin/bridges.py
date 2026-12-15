@@ -23,11 +23,13 @@ servers.
 
 from __future__ import annotations
 
+import concurrent.futures
 import ipaddress
 import json
 import re
 import socket
 import ssl
+import time
 import urllib.parse
 import urllib.request
 
@@ -99,58 +101,107 @@ def _bridge_strings(data: dict) -> list:
 
 def fetch(transports) -> list:
     """Bridge lines from the Tor Project's bridge service (country-specific
-    if it detects censorship here, otherwise its general defaults)."""
-    body = {"transports": list(transports)}
-    try:
-        data = _moat(MOAT_SETTINGS, body)
-        if data.get("errors"):
-            err = data["errors"][0]
-            raise Fatal("bridges.torproject.org: %s" % (err.get("detail") or err.get("code")))
-        lines = _bridge_strings(data) or _bridge_strings(_moat(MOAT_DEFAULTS, body))
-    except (OSError, ValueError) as exc:
-        raise Fatal("could not get bridges from bridges.torproject.org: %s" % exc)
-    return lines
+    if it detects censorship here, otherwise its general defaults). Asks for
+    all transports together and then for each one alone, so every type this
+    host can use is represented; duplicates are dropped."""
+    transports = list(transports)
+    out, errors = [], []
+    for body in [{"transports": transports}] + [{"transports": [t]} for t in transports]:
+        try:
+            data = _moat(MOAT_SETTINGS, body)
+            if data.get("errors"):
+                err = data["errors"][0]
+                errors.append(str(err.get("detail") or err.get("code")))
+                continue
+            lines = _bridge_strings(data) or _bridge_strings(_moat(MOAT_DEFAULTS, body))
+        except (OSError, ValueError) as exc:
+            errors.append(str(exc))
+            continue
+        out.extend(l for l in lines if l not in out)
+    if not out:
+        raise Fatal("could not get bridges from bridges.torproject.org: %s"
+                    % ("; ".join(errors) or "no bridges returned"))
+    return out
+
+
+def key(line: str) -> str:
+    """Identity of a bridge line (transport, address, port) for bad-lists."""
+    parsed = parse_line(line)
+    return "%s %s:%d" % parsed[:3] if parsed else line.strip()
 
 
 def works(parsed, timeout: float = 10.0) -> bool:
-    """obfs4: the port accepts TCP. webtunnel: its web server presents a
-    valid TLS certificate (expired certificates are a common failure)."""
+    return latency(parsed, timeout) is not None
+
+
+def latency(parsed, timeout: float = 10.0):
+    """Seconds to reach the bridge, or None. obfs4: the port accepts TCP.
+    webtunnel: its web server presents a valid TLS certificate (expired
+    certificates are a common failure)."""
     transport, host, port, _fpr, params = parsed
+    start = time.monotonic()
     try:
         if transport == "webtunnel":
             url = urllib.parse.urlparse(params["url"])
             ctx = ssl.create_default_context()
             with socket.create_connection((url.hostname, url.port or 443), timeout=timeout) as sock:
                 with ctx.wrap_socket(sock, server_hostname=url.hostname):
-                    return True
+                    return time.monotonic() - start
         with socket.create_connection((host, port), timeout=timeout):
-            return True
-    except (OSError, ssl.SSLError):
-        return False
+            return time.monotonic() - start
+    except (OSError, ssl.SSLError, ValueError):
+        return None
 
 
-def select(mode: str, manual_lines: list) -> list:
-    """Return validated, working bridge lines for ``mode`` (may raise Fatal)."""
+def _normalize(line: str) -> str:
+    line = line.strip()
+    return line[7:].strip() if line.lower().startswith("bridge ") else line
+
+
+def select(mode: str, manual_lines: list, exclude=()) -> list:
+    """Return validated, working bridge lines for ``mode`` (may raise Fatal).
+
+    Every candidate is probed in parallel; the fastest are kept, spread over
+    as many transport types as are available so one blocked transport does
+    not take all bridges down. Bridges in ``exclude`` (keys from ``key``,
+    e.g. ones tor could not bootstrap through) are never used again."""
     binary, supported = pt_binary()
     if not binary:
         raise Fatal("bridges need a pluggable-transport client (lyrebird or obfs4proxy), and none "
                     "is installed or packaged for this system")
+    exclude = set(exclude)
     candidates = fetch(supported) if mode == "auto" else manual_lines
-    usable, rejected = [], 0
+    parsed, rejected, skipped = [], 0, 0
     for line in candidates:
-        parsed = parse_line(line)
-        if parsed is None or parsed[0] not in supported:
+        p = parse_line(line)
+        if p is None or p[0] not in supported:
             rejected += 1
-            continue
-        if works(parsed):
-            usable.append(line.strip()[7:].strip() if line.strip().lower().startswith("bridge ")
-                          else line.strip())
+        elif key(line) in exclude:
+            skipped += 1
         else:
-            warn("bridge %s:%d (%s) did not answer; skipped" % (parsed[1], parsed[2], parsed[0]))
-        if len(usable) >= MAX_BRIDGES:
-            break
+            parsed.append((_normalize(line), p))
     if rejected:
         warn("%d bridge line(s) were invalid or need an unavailable transport; skipped" % rejected)
+    if skipped:
+        warn("%d bridge(s) skipped: tor could not bootstrap through them before" % skipped)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+        delays = list(pool.map(lambda item: latency(item[1]), parsed))
+    alive = []
+    for (line, p), delay in zip(parsed, delays):
+        if delay is None:
+            warn("bridge %s:%d (%s) did not answer; skipped" % (p[1], p[2], p[0]))
+        else:
+            alive.append((delay, p[0], line))
+    alive.sort()
+    # Round-robin over transports, fastest first within each.
+    by_type = {}
+    for delay, transport, line in alive:
+        by_type.setdefault(transport, []).append(line)
+    usable = []
+    while len(usable) < MAX_BRIDGES and any(by_type.values()):
+        for transport in sorted(by_type, key=lambda t: alive[[a[1] for a in alive].index(t)][0]):
+            if by_type[transport] and len(usable) < MAX_BRIDGES:
+                usable.append(by_type[transport].pop(0))
     if not usable:
         raise Fatal("no working bridges (%s mode)" % mode)
     ok("using %d bridge(s): %s" % (len(usable), ", ".join(sorted({l.split()[0] for l in usable}))))

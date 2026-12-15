@@ -195,13 +195,49 @@ def resolve_bridges(settings: Settings, pk, state: dict, refresh: bool = False) 
     if not bridges.pt_binary()[0] and pk is not None:
         pk.try_install(["lyrebird"])
     if mode == "auto" and not refresh:
-        saved = [l for l in state.get("bridges", []) if bridges.parse_line(l)]
+        bad = set(state.get("bad_bridges", []))
+        saved = [l for l in state.get("bridges", [])
+                 if bridges.parse_line(l) and bridges.key(l) not in bad]
         alive = [l for l in saved if bridges.works(bridges.parse_line(l))]
         if alive:
             return alive
-    lines = bridges.select(mode, settings.bridge_lines)
+    lines = bridges.select(mode, settings.bridge_lines, state.get("bad_bridges", []))
     state["bridges"] = lines
     return lines
+
+
+def mark_bridges_bad(state: dict, lines: list) -> None:
+    """Remember bridges tor could not bootstrap through (newest 200 kept)."""
+    bad = [k for k in state.get("bad_bridges", []) if k not in {bridges.key(l) for l in lines}]
+    state["bad_bridges"] = (bad + [bridges.key(l) for l in lines])[-200:]
+
+
+# A bridge set gets this long to finish bootstrapping, and may not sit at the
+# same bootstrap percentage for longer than BRIDGE_STALL, before it is
+# replaced. Direct (no-bridge) tor keeps the overall 10-minute deadline.
+BRIDGE_BOOTSTRAP = 300
+BRIDGE_STALL = 120
+BRIDGE_ROUNDS = 4
+
+
+class _BridgesStalled(Exception):
+    pass
+
+
+def _bridge_watch(start: float):
+    seen = {"progress": -1, "since": start}
+
+    def check(ctl: TorControl) -> None:
+        _report_bootstrap(ctl)
+        progress, summary = ctl.bootstrap_progress()
+        now = time.monotonic()
+        if progress >= 100:
+            return
+        if progress != seen["progress"]:
+            seen["progress"], seen["since"] = progress, now
+        if now - start > BRIDGE_BOOTSTRAP or now - seen["since"] > BRIDGE_STALL:
+            raise _BridgesStalled("%d%%: %s" % (progress, summary))
+    return check
 
 
 def write_torrc(settings: Settings, services: Services, state: dict, tor_bin: str,
@@ -430,18 +466,36 @@ def install(args) -> int:
     services.enable(tor_unit)
     restart = torrc_changed or units_changed or generated is not None or bool(args.client_auth) \
         or identity_changed or not services.is_active(tor_unit)
-    if restart:
-        info("starting tor (first start downloads the network consensus; usually < 2 minutes)")
-        services.restart(tor_unit)
-    deadline = time.monotonic() + 600
-    with _wait_control(time.monotonic() + 60) as ctl:
-        address = _wait_address(deadline)
+    rounds = BRIDGE_ROUNDS if bridge_lines else 1
+    for attempt in range(1, rounds + 1):
         if restart:
-            if not ctl.wait_for_upload(address, deadline, _report_bootstrap):
-                raise Fatal("tor did not publish the onion service within 10 minutes "
-                            "(check: journalctl -u onionlab-tor)")
-        elif not ctl.has_descriptor(address):
-            raise Fatal("tor is running but has no onion service descriptor")
+            info("starting tor (first start downloads the network consensus; usually < 2 minutes)")
+            services.restart(tor_unit)
+        start = time.monotonic()
+        deadline = start + 600
+        try:
+            with _wait_control(start + 60) as ctl:
+                address = _wait_address(deadline)
+                if restart:
+                    watch = _bridge_watch(start) if bridge_lines else _report_bootstrap
+                    if not ctl.wait_for_upload(address, deadline, watch):
+                        raise Fatal("tor did not publish the onion service within 10 minutes "
+                                    "(check: journalctl -u onionlab-tor)")
+                elif not ctl.has_descriptor(address):
+                    raise Fatal("tor is running but has no onion service descriptor")
+            break
+        except _BridgesStalled as exc:
+            mark_bridges_bad(state, bridge_lines)
+            save_state(state)
+            if attempt == rounds or settings.bridges_mode != "auto":
+                raise Fatal("tor could not bootstrap through the bridges (%s); %s" % (
+                    exc, "tried %d sets" % rounds if settings.bridges_mode == "auto"
+                    else "add other bridge lines to [tor] bridge_lines, or use bridges = auto"))
+            warn("bridges too slow or blocked (bootstrap %s); trying another set" % exc)
+            bridge_lines = resolve_bridges(settings, pk, state, refresh=True)
+            write_torrc(settings, services, state, tor_bin, bridge_lines)
+            save_state(state)
+            restart = True
     ok("onion service published: %s" % address)
 
     # ---- app

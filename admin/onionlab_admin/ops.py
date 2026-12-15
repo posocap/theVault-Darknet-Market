@@ -276,8 +276,10 @@ def check(args) -> int:
 def _refresh_bridges(settings, services, state) -> None:
     """Automatic bridges stop working over time (blocked, retired): fetch a
     fresh set before restarting a tor that cannot bootstrap."""
-    from .install import resolve_bridges, write_torrc
+    from .install import mark_bridges_bad, resolve_bridges, write_torrc
     try:
+        if settings.bridges_mode == "auto":
+            mark_bridges_bad(state, state.get("bridges", []))
         lines = resolve_bridges(settings, None, state, refresh=True)
         write_torrc(settings, services, state, tor.tor_binary(), lines)
         save_state(state)
