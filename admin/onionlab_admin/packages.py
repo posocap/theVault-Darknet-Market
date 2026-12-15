@@ -36,15 +36,23 @@ NAMES = {
     "unattended": {"deb": "unattended-upgrades"},
     "gpg":       {"deb": "gpg"},
     "lyrebird":  {"deb": "lyrebird", "pac": "lyrebird", "apk": "lyrebird", "suse": "lyrebird"},
+    # obfs4-only client; Fedora/EPEL call the package "obfs4".
+    "obfs4proxy": {"deb": "obfs4proxy", "rpm": "obfs4", "suse": "obfs4proxy"},
     "ca":        {"deb": "ca-certificates", "rpm": "ca-certificates", "pac": "ca-certificates",
                   "suse": "ca-certificates", "apk": "ca-certificates"},
 }
 
 
 class Packages:
-    def __init__(self, distro: Distro, state: dict):
+    def __init__(self, distro: Distro, state: dict, bundle=None, proxy=None):
+        """``bundle``: an offline.Bundle; packages then come only from it.
+        ``proxy``: (socks_url, http_url) of a Tor client; every download then
+        goes through Tor (see torclient.py)."""
         self.d = distro
         self.state = state
+        self.bundle = bundle
+        self.proxy = proxy
+        self._apt_conf = None
         self.family = distro.family
         if self.family is None:
             raise Fatal("unsupported distribution: %s (supported families: Debian/Ubuntu, "
@@ -68,18 +76,70 @@ class Packages:
     def name(self, logical: str) -> str | None:
         return NAMES.get(logical, {}).get(self.family)
 
+    # ------------------------------------------------------------ command lines
+    def _apt(self, *args) -> list:
+        extra = self.bundle.apt_options() if self.bundle else []
+        return ["apt-get"] + APT_LOCK + extra + list(args)
+
+    def _dnf(self, *args) -> list:
+        extra = self.bundle.dnf_options() if self.bundle else []
+        if self.proxy:
+            extra.append("--setopt=proxy=" + self.proxy[0])
+        return ["dnf"] + extra + list(args)
+
+    def _env(self, base: dict | None = None) -> dict:
+        env = dict(base or {})
+        if self.proxy:
+            socks, http = self.proxy
+            # libcurl-based tools (dnf, zypper, pacman) use the SOCKS URL;
+            # apk only knows HTTP proxies (CONNECT through Tor's HTTP tunnel).
+            env.update({"ALL_PROXY": socks, "all_proxy": socks, "http_proxy": socks,
+                        "https_proxy": http, "HTTPS_PROXY": http, "no_proxy": "", "NO_PROXY": ""})
+            if self.family == "deb":
+                env["APT_CONFIG"] = self._apt_proxy_conf()
+        return env
+
+    def _apt_proxy_conf(self) -> str:
+        """An apt config that routes every apt download (apt-get and
+        unattended-upgrade alike) through Tor."""
+        if self._apt_conf is None:
+            fd, path = tempfile.mkstemp(prefix="onionlab-apt-", suffix=".conf")
+            socks = self.proxy[0]
+            with os.fdopen(fd, "w") as fh:
+                if os.path.exists("/etc/apt/apt.conf"):
+                    fh.write('#include "/etc/apt/apt.conf";\n')
+                fh.write('Acquire::http::Proxy "%s";\nAcquire::https::Proxy "%s";\n'
+                         'Acquire::Retries "5";\n' % (socks, socks))
+            self._apt_conf = path
+        return self._apt_conf
+
+    def close(self) -> None:
+        if self._apt_conf:
+            try:
+                os.unlink(self._apt_conf)
+            except OSError:
+                pass
+            self._apt_conf = None
+
+    def _missing_from_bundle(self, pkgs: list) -> None:
+        missing = [p for p in pkgs if p not in self.bundle.names]
+        if missing:
+            raise Fatal("package(s) %s are not in the offline bundle and this server does not "
+                        "download packages when a bundle is used; rebuild the bundle"
+                        % ", ".join(missing))
+
     # ------------------------------------------------------------ actions
     def refresh(self) -> None:
         if self._refreshed:
             return
         if self.family == "deb":
-            run(["apt-get"] + APT_LOCK + ["update", "-q"], env=APT_ENV, timeout=900)
+            run(self._apt("update", "-q"), env=self._env(APT_ENV), timeout=900)
         elif self.family == "rpm":
-            run(["dnf", "-q", "-y", "makecache"], timeout=900)
+            run(self._dnf("-q", "-y", "makecache"), env=self._env(), timeout=900)
         elif self.family == "suse":
-            run(["zypper", "--non-interactive", "--quiet", "refresh"], timeout=900)
+            run(["zypper", "--non-interactive", "--quiet", "refresh"], env=self._env(), timeout=900)
         elif self.family == "apk":
-            run(["apk", "update", "-q"], timeout=900)
+            run(["apk", "update", "-q"], env=self._env(), timeout=900)
         # Arch: refreshing alone (pacman -Sy) followed by installing creates an
         # unsupported partial upgrade; install() uses -Syu instead.
         self._refreshed = True
@@ -93,20 +153,25 @@ class Packages:
                 wanted.append(pkg)
         if not wanted:
             return []
-        info("installing packages: %s" % " ".join(wanted))
+        if self.bundle:
+            self._missing_from_bundle(wanted)
+        info("installing packages%s: %s" % (" from the offline bundle" if self.bundle else "",
+                                            " ".join(wanted)))
         self.refresh()
         if self.family == "deb":
-            run(["apt-get"] + APT_LOCK + ["install", "-y", "-q", "--no-install-recommends"] + wanted,
-                env=APT_ENV, timeout=1800)
+            run(self._apt("install", "-y", "-q", "--no-install-recommends", *wanted),
+                env=self._env(APT_ENV), timeout=1800)
         elif self.family == "rpm":
-            run(["dnf", "install", "-y", "-q"] + wanted, timeout=1800)
+            run(self._dnf("install", "-y", "-q", *wanted), env=self._env(), timeout=1800)
         elif self.family == "suse":
-            run(["zypper", "--non-interactive", "install", "--no-recommends"] + wanted, timeout=1800)
+            run(["zypper", "--non-interactive", "install", "--no-recommends"] + wanted,
+                env=self._env(), timeout=1800)
         elif self.family == "pac":
             # Arch only supports full upgrades; this is the documented way.
-            run(["pacman", "-Syu", "--noconfirm", "--needed"] + wanted, timeout=3600)
+            run(["pacman", "-Syu", "--noconfirm", "--needed"] + wanted, env=self._env(),
+                timeout=3600)
         elif self.family == "apk":
-            run(["apk", "add", "--no-progress"] + wanted, timeout=1800)
+            run(["apk", "add", "--no-progress"] + wanted, env=self._env(), timeout=1800)
         recorded = self.state.setdefault("packages_added", [])
         for pkg in wanted:
             if pkg not in recorded:
@@ -128,19 +193,23 @@ class Packages:
         pkgs = [p for p in pkgs if self.installed(p)]
         if not pkgs:
             return
+        if self.bundle:
+            pkgs = [p for p in pkgs if p in self.bundle.names]
+            if not pkgs:
+                return
         if self.family == "deb":
-            run(["apt-get"] + APT_LOCK + ["update", "-q"], env=APT_ENV, timeout=900)
-            run(["apt-get"] + APT_LOCK + ["install", "-y", "-q", "--only-upgrade",
-                                          "--no-install-recommends"] + pkgs,
-                env=APT_ENV, timeout=1800)
+            run(self._apt("update", "-q"), env=self._env(APT_ENV), timeout=900)
+            run(self._apt("install", "-y", "-q", "--only-upgrade", "--no-install-recommends",
+                          *pkgs), env=self._env(APT_ENV), timeout=1800)
         elif self.family == "rpm":
-            run(["dnf", "upgrade", "-y", "-q", "--refresh"] + pkgs, timeout=1800)
+            run(self._dnf("upgrade", "-y", "-q", "--refresh", *pkgs), env=self._env(),
+                timeout=1800)
         elif self.family == "suse":
-            run(["zypper", "--non-interactive", "--quiet", "refresh"], timeout=900)
-            run(["zypper", "--non-interactive", "update"] + pkgs, timeout=1800)
+            run(["zypper", "--non-interactive", "--quiet", "refresh"], env=self._env(), timeout=900)
+            run(["zypper", "--non-interactive", "update"] + pkgs, env=self._env(), timeout=1800)
         elif self.family == "apk":
-            run(["apk", "update", "-q"], timeout=900)
-            run(["apk", "upgrade", "--no-progress"] + pkgs, timeout=1800)
+            run(["apk", "update", "-q"], env=self._env(), timeout=900)
+            run(["apk", "upgrade", "--no-progress"] + pkgs, env=self._env(), timeout=1800)
         elif self.family == "pac":
             raise Fatal("Arch supports only full system upgrades: run 'pacman -Syu'")
 
@@ -149,16 +218,18 @@ class Packages:
         if self.family == "deb":
             if not which("unattended-upgrade"):
                 raise Fatal("unattended-upgrades is not installed")
-            run(["apt-get"] + APT_LOCK + ["update", "-q"], env=APT_ENV, timeout=900)
-            run(["unattended-upgrade"], env=APT_ENV, timeout=3600)
+            run(self._apt("update", "-q"), env=self._env(APT_ENV), timeout=900)
+            run(["unattended-upgrade"], env=self._env(APT_ENV), timeout=3600)
         elif self.family == "rpm":
-            run(["dnf", "upgrade", "-y", "-q", "--refresh", "--security"], timeout=3600)
+            run(self._dnf("upgrade", "-y", "-q", "--refresh", "--security"), env=self._env(),
+                timeout=3600)
         elif self.family == "suse":
-            run(["zypper", "--non-interactive", "patch", "--category", "security"], timeout=3600)
+            run(["zypper", "--non-interactive", "patch", "--category", "security"],
+                env=self._env(), timeout=3600)
         elif self.family == "apk":
             # Alpine stable branches receive only security and bug fixes.
-            run(["apk", "update", "-q"], timeout=900)
-            run(["apk", "upgrade", "--no-progress"], timeout=3600)
+            run(["apk", "update", "-q"], env=self._env(), timeout=900)
+            run(["apk", "upgrade", "--no-progress"], env=self._env(), timeout=3600)
         elif self.family == "pac":
             raise Fatal("Arch supports only full system upgrades: run 'pacman -Syu' regularly")
 
@@ -198,6 +269,10 @@ class Packages:
     # ------------------------------------------------------------ EPEL
     def ensure_epel(self) -> None:
         """tor for RHEL-family systems lives in EPEL."""
+        if self.bundle and self.d.is_el:
+            if not self.installed("epel-release"):
+                self.install(["epel-release"])
+            return
         if not self.d.is_el or self.installed("epel-release") or self.installed("oracle-epel-release-el%d" % self.d.major_version):
             return
         if self.d.id == "ol":
@@ -220,6 +295,8 @@ class Packages:
         serves this release and architecture, and falls back to the distro
         package otherwise.
         """
+        if self.bundle:
+            return self._tor_repo_from_bundle()
         codename = self.d.codename
         arch = run(["dpkg", "--print-architecture"]).stdout.strip()
         if not codename:
@@ -273,6 +350,25 @@ class Packages:
         # The keyring package keeps the signing key current from now on.
         self.install(["deb.torproject.org-keyring"])
         ok("Tor Project repository configured (signing key %s verified)" % TOR_KEY_FPR[-16:])
+        return True
+
+    def _tor_repo_from_bundle(self) -> bool:
+        """Configure deb.torproject.org from the key and sources the bundle
+        builder verified (fingerprint checked there); nothing is fetched.
+        Later updates reach the repository only through Tor."""
+        keyring, sources = self.bundle.meta("tor-keyring.gpg"), self.bundle.meta("tor.sources")
+        if not (os.path.isfile(keyring) and os.path.isfile(sources)):
+            return False
+        with open(keyring, "rb") as fh:
+            write_file(TOR_KEYRING, fh.read(), 0o644)
+        with open(sources, encoding="utf-8") as fh:
+            write_file(TOR_SOURCES, "# Added by onionlab (removed by 'onionlab uninstall')\n"
+                       + fh.read(), 0o644)
+        self.state["tor_repo"] = True
+        self._refreshed = False
+        if "deb.torproject.org-keyring" in self.bundle.names:
+            self.install(["deb.torproject.org-keyring"])
+        ok("Tor Project repository configured from the bundle (key %s)" % TOR_KEY_FPR[-16:])
         return True
 
     def remove_tor_repo(self) -> None:

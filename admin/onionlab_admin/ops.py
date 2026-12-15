@@ -402,6 +402,12 @@ def identity_cmd(args) -> int:
 
 # ======================================================================= update
 
+def _apply_updates(pk, settings, args) -> None:
+    pk.upgrade(["tor", "deb.torproject.org-keyring", "lyrebird", "obfs4proxy", "obfs4"])
+    if settings.host("auto_updates") or not args.auto:
+        pk.security_upgrade()
+
+
 def update(args) -> int:
     _require_root()
     Output.quiet = args.quiet
@@ -420,9 +426,20 @@ def update(args) -> int:
         raise Fatal("Arch Linux supports only full upgrades: run 'pacman -Syu', then "
                     "'onionlab check --heal' restarts tor if it was upgraded")
     before = tor.tor_version()
-    pk.upgrade(["tor", "deb.torproject.org-keyring"])
-    if settings.host("auto_updates") or not args.auto:
-        pk.security_upgrade()
+    if settings.host("updates_via_tor"):
+        from .torclient import tor_proxy
+        try:
+            with tor_proxy(tor.tor_binary(), state.get("bridges", [])) as proxy:
+                pk = Packages(distro, state, proxy=proxy)
+                try:
+                    _apply_updates(pk, settings, args)
+                finally:
+                    pk.close()
+        except Fatal as exc:
+            # Never fall back to a direct connection.
+            raise Fatal("updates skipped (they only run through Tor): %s" % exc)
+    else:
+        _apply_updates(pk, settings, args)
     after = tor.tor_version()
     if after != before:
         info("tor upgraded %s -> %s; restarting the instance" % (tor.version_string(before),

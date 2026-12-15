@@ -158,19 +158,24 @@ def _normalize(line: str) -> str:
     return line[7:].strip() if line.lower().startswith("bridge ") else line
 
 
-def select(mode: str, manual_lines: list, exclude=()) -> list:
+def select(mode: str, manual_lines: list, exclude=(), pool=None) -> list:
     """Return validated, working bridge lines for ``mode`` (may raise Fatal).
 
     Every candidate is probed in parallel; the fastest are kept, spread over
     as many transport types as are available so one blocked transport does
     not take all bridges down. Bridges in ``exclude`` (keys from ``key``,
-    e.g. ones tor could not bootstrap through) are never used again."""
+    e.g. ones tor could not bootstrap through) are never used again.
+    ``pool``: in auto mode, candidates from the offline bundle; then nothing
+    is fetched from this server."""
     binary, supported = pt_binary()
     if not binary:
         raise Fatal("bridges need a pluggable-transport client (lyrebird or obfs4proxy), and none "
                     "is installed or packaged for this system")
     exclude = set(exclude)
-    candidates = fetch(supported) if mode == "auto" else manual_lines
+    if mode == "auto":
+        candidates = pool if pool is not None else fetch(supported)
+    else:
+        candidates = manual_lines
     parsed, rejected, skipped = [], 0, 0
     for line in candidates:
         p = parse_line(line)
@@ -203,6 +208,10 @@ def select(mode: str, manual_lines: list, exclude=()) -> list:
             if by_type[transport] and len(usable) < MAX_BRIDGES:
                 usable.append(by_type[transport].pop(0))
     if not usable:
+        if pool is not None:
+            raise Fatal("none of the offline bundle's bridges work any more: rebuild the bundle "
+                        "on your computer (python3 wizard.py bundle) for fresh ones, or set "
+                        "[tor] bridge_lines")
         raise Fatal("no working bridges (%s mode)" % mode)
     ok("using %d bridge(s): %s" % (len(usable), ", ".join(sorted({l.split()[0] for l in usable}))))
     return usable

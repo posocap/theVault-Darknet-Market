@@ -15,11 +15,22 @@ Python ≥ 3.9 (installed automatically if missing).
 On your computer (optional, but this is where you make it yours):
 
 ```sh
-python3 wizard.py            # choose site, captcha, accounts, hardening
+python3 wizard.py            # choose site, captcha, accounts, hardening; offers a bundle
 python3 wizard.py preview    # look at it on http://127.0.0.1:8080
+python3 wizard.py bundle --target debian:13    # offline packages (needs podman or docker)
 ```
 
-On the server (copy the directory over, e.g. with `scp -r` or `git clone`):
+The **offline bundle** (`bundle/`) holds every package the server needs, for
+its exact distribution, version and CPU, so the server downloads nothing and
+its hosting provider never sees it fetch tor. It is built in a throwaway
+container of the target system, through your local Tor if it is running
+(9050/9150, or `--proxy`), with a random set of everyday decoy packages
+downloaded in the same batch so the download seen here does not match the
+server. It also carries spare bridges. Supported: Debian, Ubuntu, Fedora,
+Rocky, AlmaLinux, CentOS Stream; other systems install online.
+
+On the server (copy the whole directory, bundle included, e.g. `scp -r` or
+`rsync` over SSH):
 
 ```sh
 sudo ./install.sh            # shows what it will do, asks once
@@ -81,7 +92,18 @@ provider no longer sees connections to public Tor relays. `auto` fetches and
 tests bridges from bridges.torproject.org; `manual` uses lines you obtained
 yourself (most discreet; pair it with `[host] tor_repo = no`). Needs
 `lyrebird`/`obfs4proxy`, packaged on Debian/Ubuntu (via the Tor repository).
-The watchdog fetches fresh bridges if `auto` bridges stop working.
+Bridges that stall tor's bootstrap are dropped and replaced automatically
+(up to 4 sets at install; the watchdog does the same later). With an offline
+bundle, `auto` uses the bundle's spare bridges and the server never contacts
+bridges.torproject.org.
+
+## Updates through Tor
+
+`[host] updates_via_tor = yes` (default): the daily update starts a separate,
+short-lived tor client (same bridges, its own state) and sends every package
+download through it. If it cannot connect, the update is skipped, never made
+directly. The distribution's own update timers are switched off because they
+would fetch directly; `onionlab uninstall` turns them back on.
 
 ## What the installer does
 

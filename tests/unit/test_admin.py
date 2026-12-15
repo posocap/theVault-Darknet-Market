@@ -275,3 +275,98 @@ class BridgeSelectionTest(unittest.TestCase):
         self.assertTrue(chosen[0].startswith("obfs4 192.0.2.4"))   # fastest left after exclusion
         self.assertEqual(sum(l.startswith("webtunnel") for l in chosen), 2)  # both types used
         self.assertFalse(any("192.0.2.1:" in l or "192.0.2.3:" in l for l in chosen))
+
+
+class OfflineBundleTest(unittest.TestCase):
+    def _bundle(self, tmp, tamper=False, extra=False):
+        import hashlib, json, os
+        os.makedirs(os.path.join(tmp, "pkgs"))
+        os.makedirs(os.path.join(tmp, "meta"))
+        files = {"pkgs/Packages": b"Package: tor\nVersion: 1\n\nPackage: lyrebird\n",
+                 "pkgs/tor_1_amd64.deb": b"deb", "meta/top.txt": b"tor\n"}
+        for rel, data in files.items():
+            with open(os.path.join(tmp, rel), "wb") as fh:
+                fh.write(data)
+        manifest = {"format": 1, "id": "debian", "version": "13", "family": "deb",
+                    "arch": "amd64", "packages": ["tor"], "bridges": ["obfs4 x"],
+                    "files": {r: hashlib.sha256(d).hexdigest() for r, d in files.items()}}
+        with open(os.path.join(tmp, "manifest.json"), "w") as fh:
+            json.dump(manifest, fh)
+        if tamper:
+            with open(os.path.join(tmp, "pkgs/tor_1_amd64.deb"), "wb") as fh:
+                fh.write(b"evil")
+        if extra:
+            with open(os.path.join(tmp, "pkgs/sneaky.deb"), "wb") as fh:
+                fh.write(b"x")
+
+    def _distro(self, ident="debian", version="13"):
+        from onionlab_admin.common import Distro
+        d = Distro.__new__(Distro)
+        d.id, d.fields = ident, {"VERSION_ID": version}
+        return d
+
+    def test_verification(self):
+        import platform, tempfile
+        from onionlab_admin import offline
+        from onionlab_admin.common import Fatal
+        if offline._ARCH.get(platform.machine()) != "amd64":
+            self.skipTest("fixture is amd64")
+        with tempfile.TemporaryDirectory() as tmp:
+            self._bundle(tmp)
+            b = offline.Bundle(tmp, self._distro())
+            self.assertEqual(b.names, {"tor", "lyrebird"})
+            self.assertEqual(b.bridges, ["obfs4 x"])
+            with self.assertRaises(Fatal):
+                offline.Bundle(tmp, self._distro("fedora", "43"))
+            with self.assertRaises(Fatal):
+                offline.Bundle(tmp, self._distro("debian", "12"))
+        for kind in ("tamper", "extra"):
+            with tempfile.TemporaryDirectory() as tmp:
+                self._bundle(tmp, **{kind: True})
+                with self.assertRaises(Fatal):
+                    offline.Bundle(tmp, self._distro())
+
+    def test_packages_never_download_outside_bundle(self):
+        from onionlab_admin import packages
+        from onionlab_admin.common import Fatal
+
+        class FakeBundle:
+            names = {"tor"}
+        d = self._distro()
+        d.family = "deb"
+        pk = packages.Packages(d, {}, bundle=FakeBundle())
+        pk.installed = lambda name: False
+        with self.assertRaises(Fatal):
+            pk.install(["nftables"])
+
+    def test_proxy_env_routes_everything_through_tor(self):
+        import os
+        from onionlab_admin import packages
+        d = self._distro()
+        d.family = "deb"
+        pk = packages.Packages(d, {}, proxy=("socks5h://127.0.0.1:1", "http://127.0.0.1:2"))
+        env = pk._env({})
+        try:
+            self.assertEqual(env["ALL_PROXY"], "socks5h://127.0.0.1:1")
+            self.assertEqual(env["https_proxy"], "http://127.0.0.1:2")
+            with open(env["APT_CONFIG"]) as fh:
+                conf = fh.read()
+            self.assertIn('Acquire::http::Proxy "socks5h://127.0.0.1:1"', conf)
+            self.assertIn('Acquire::https::Proxy "socks5h://127.0.0.1:1"', conf)
+        finally:
+            pk.close()
+        self.assertFalse(os.path.exists(env["APT_CONFIG"]))
+
+    def test_update_tor_client_command(self):
+        from onionlab_admin import torclient, bridges
+        orig = bridges.pt_binary
+        bridges.pt_binary = lambda: ("/usr/bin/lyrebird", ["obfs4"])
+        try:
+            cmd = torclient.command("/usr/bin/tor", 1111, 2222, ["obfs4 1.2.3.4:5 X cert=y"])
+        finally:
+            bridges.pt_binary = orig
+        self.assertIn("127.0.0.1:1111", cmd)
+        self.assertIn("127.0.0.1:2222", cmd)
+        self.assertEqual(cmd[cmd.index("--ControlPort") + 1], "0")
+        self.assertIn("--UseBridges", cmd)
+        self.assertEqual(cmd[cmd.index("--Bridge") + 1], "obfs4 1.2.3.4:5 X cert=y")

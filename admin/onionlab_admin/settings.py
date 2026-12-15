@@ -12,7 +12,7 @@ DEFAULTS = {
     "app": {"port": "8085", "proxy_protocol": "yes"},
     "tor": {"pow": "auto", "max_streams": "32", "bridges": "none", "bridge_lines": ""},
     "host": {"firewall": "yes", "allow_ports": "", "ssh_hardening": "yes",
-             "auto_updates": "yes", "time_sync": "yes", "tor_repo": "yes",
+             "auto_updates": "yes", "updates_via_tor": "yes", "time_sync": "yes", "tor_repo": "yes",
              "allow_relay_host": "no"},
 }
 
@@ -56,7 +56,7 @@ class Settings:
         from .host import parse_port_spec
         self.app_port
         self.max_streams
-        for key in ("firewall", "ssh_hardening", "auto_updates", "time_sync", "tor_repo",
+        for key in ("firewall", "ssh_hardening", "auto_updates", "updates_via_tor", "time_sync", "tor_repo",
                     "allow_relay_host"):
             self._bool("host", key)
         self._bool("app", "proxy_protocol")

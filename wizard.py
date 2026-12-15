@@ -246,10 +246,26 @@ def interactive() -> int:
         fh.write(text)
     print("\nWrote config/onionlab.ini.")
     status = check()
-    if status == 0:
-        print("\nNext:\n  python3 wizard.py preview      # look at it locally\n"
-              "  copy this directory to the server, then:  sudo ./install.sh")
-    return status
+    if status != 0:
+        return status
+    print("\nOffline package bundle (recommended): your server then downloads nothing,\n"
+          "so its hosting provider never sees it fetch tor. Needs podman or docker here.")
+    if yes("Build a bundle now?", True):
+        target = ask("Server distribution and version (e.g. debian:13, ubuntu:24.04, "
+                     "fedora:43, rocky:9)", "debian:13")
+        arch = "arm64" if choose("Server CPU", ["x86-64 (most VPS)", "ARM64"], 1) == 2 \
+            else "amd64"
+        import bundle
+        try:
+            bundle.main(["--target", target, "--arch", arch])
+        except SystemExit as exc:
+            if exc.code:
+                print("Bundle not built; you can retry with: python3 wizard.py bundle --target "
+                      + target)
+    print("\nNext:\n  python3 wizard.py preview      # look at it locally\n"
+          "  copy this whole directory to the server (scp -r / rsync over SSH), then:\n"
+          "  sudo ./install.sh")
+    return 0
 
 
 # ---------------------------------------------------------------- check / preview
@@ -283,7 +299,11 @@ def preview(port: int) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", nargs="?", default="setup", choices=("setup", "check", "preview"))
+    if len(sys.argv) > 1 and sys.argv[1] == "bundle":
+        import bundle
+        return bundle.main(sys.argv[2:])
+    parser.add_argument("command", nargs="?", default="setup",
+                        choices=("setup", "check", "preview", "bundle"))
     parser.add_argument("--port", type=int, default=8080, help="preview port (default 8080)")
     args = parser.parse_args()
     if sys.version_info < (3, 9):

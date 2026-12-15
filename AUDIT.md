@@ -221,9 +221,43 @@ query the bridge service again; the watchdog refetches when tor cannot
 bootstrap for 20 minutes. Bridges become the service's entry guards.
 Stealth caveat: `auto` makes one request to bridges.torproject.org, and the
 Debian Tor repo is on torproject.org too; `manual` + `tor_repo = no` avoids
-both. Fedora/RHEL package no pluggable transports: bridges fail with a clear
-message there (unless the operator installs lyrebird). Moat client written
+both. Fedora packages obfs4proxy as `obfs4` (obfs4 only, no webtunnel); the
+installer maps the name per family. Moat client written
 independently (legalprivacy's is GPL-3.0; onionlab is MIT).
+
+### 2.10c Offline bundles and updates through Tor
+Goal: the hosting provider never sees the server fetch tor, its transports
+or anything from torproject.org; the operator's own network does not see a
+download set matching the server.
+* `bundle.py` (via `wizard.py bundle`) runs on the operator's computer, in a
+  disposable container of the exact target distribution/version/arch.
+  Debian/Ubuntu: `apt-cache depends --recurse` closure, downloaded with
+  `apt-get download` (apt verifies every hash against the signed Release);
+  the Tor Project key is fingerprint-checked in the container. RPM: `dnf
+  download --resolve --alldeps`; distribution GPG keys are shipped and the
+  server installs with `gpgcheck=1`. The whole closure ships, so a server
+  with older libraries still installs; it installs only what is missing.
+* Decoys: 10–24 random everyday packages from a ~50-name pool, shuffled into
+  the same download batch, then discarded. Downloads use local Tor when it
+  answers on 9050/9150 (or `--proxy`); without it the builder says the
+  download is direct. Spare bridges are fetched here too (all transports).
+* `offline.Bundle` verifies manifest SHA-256 for every file, rejects unlisted
+  files and symlinks, and refuses a bundle for another distro/version/arch.
+  With a bundle, `Packages` sees only it (apt: private SourceParts/Lists;
+  dnf: private reposdir); a missing package is an error, never a download.
+  `install.sh` verifies `SHA256SUMS` with `sha256sum` before using the bundle
+  for Python. A copy is kept root-only in /var/lib/onionlab/bundle for
+  bridge refreshes.
+* `torclient.tor_proxy`: updates use a second tor (not the service's — keeps
+  client traffic out of the onion-service instance), persistent data dir
+  under /var/lib/onionlab-tor/update-client, loopback SOCKS + HTTP-tunnel
+  ports, same bridges, run as the tor user. apt via a temporary APT_CONFIG
+  (covers unattended-upgrade), dnf via `--setopt=proxy`, others via
+  ALL_PROXY/https_proxy. No direct fallback. Distro update timers (apt-daily,
+  dnf-makecache, dnf-automatic) are disabled and recorded for uninstall.
+* Not covered: NTP (chrony to public pools: ordinary traffic) and the initial
+  copy of the bundle (operator's SSH). Untested: SELinux enforcing with the
+  update client (binds loopback ports from the update service's domain).
 
 ### 2.11 Post-quantum ("harvest now, decrypt later") inventory
 

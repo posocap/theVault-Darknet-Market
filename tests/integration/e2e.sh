@@ -81,6 +81,19 @@ step "watchdog and update units run under their own sandbox"
 systemctl start onionlab-watchdog.service || { journalctl -u onionlab-watchdog -n 20 --no-pager; fail "watchdog unit"; }
 pass "watchdog unit ran clean"
 
+step "updates go only through a separate, short-lived Tor client"
+systemctl start onionlab-update.service || { tail -30 /var/log/onionlab/admin.log; fail "update unit"; }
+grep -q "update tor client ready" /var/log/onionlab/admin.log \
+  && pass "update ran through Tor" || { tail -20 /var/log/onionlab/admin.log; fail "update did not use Tor"; }
+pgrep -f '[u]pdate-client' >/dev/null && fail "update tor client still running"
+for t in apt-daily.timer apt-daily-upgrade.timer dnf-makecache.timer dnf5-makecache.timer; do
+  case "$(systemctl is-enabled "$t" 2>/dev/null)" in
+    enabled|enabled-runtime) fail "$t still enabled (would update directly)" ;;
+  esac
+  systemctl is-active --quiet "$t" && fail "$t still active (would update directly)"
+done
+pass "update tor client stopped; distribution update timers off"
+
 step "reachability from a separate tor client over the real network"
 client_tor ""
 fetch "$URL/" || { cat /tmp/curlerr; fail "onion not reachable"; }

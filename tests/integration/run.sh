@@ -44,6 +44,13 @@ git -C "$REPO" ls-files -co --exclude-standard -z | (cd "$REPO" && xargs -0 tar 
   | tar xf - -C "$tmp"
 podman cp "$tmp/." "$NAME:/src"
 rm -rf "$tmp"
+# WITH_BUNDLE=1: ship ./bundle and remove every system package source first,
+# so the install can only succeed if it needs no package downloads at all.
+if [ "${WITH_BUNDLE:-0}" = 1 ]; then
+  podman cp "${BUNDLE:-$REPO/bundle}" "$NAME:/src/bundle"
+  podman exec "$NAME" sh -c 'rm -f /etc/apt/sources.list /etc/apt/sources.list.d/* \
+    /etc/yum.repos.d/*.repo; rm -rf /var/lib/apt/lists/*'
+fi
 
 if [ "$FILE" = alpine ]; then
   sleep 5   # busybox init + openrc default runlevel

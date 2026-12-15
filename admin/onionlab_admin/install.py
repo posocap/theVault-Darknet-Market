@@ -9,7 +9,7 @@ import sys
 import time
 import urllib.request
 
-from . import __version__, bridges, host, identity, tor
+from . import __version__, bridges, host, identity, offline, tor
 from .common import (APP_DATA_DIR, APP_USER, CLI_PATH, CONFIG_PATH, ETC_DIR, LIB_DIR, LOG_DIR,
                      PACKAGE_DIR, STATE_DIR, TOR_USER, TORRC_PATH, UNIT_APP, UNIT_FIREWALL,
                      UNIT_TOR, TIMER_UPDATE, TIMER_WATCHDOG, OPENRC_PERIODIC, Distro, Fatal,
@@ -192,8 +192,13 @@ def resolve_bridges(settings: Settings, pk, state: dict, refresh: bool = False) 
     if mode == "none":
         state.pop("bridges", None)
         return []
+    bundle = pk.bundle if pk is not None else offline.stage(None, Distro())
     if not bridges.pt_binary()[0] and pk is not None:
-        pk.try_install(["lyrebird"])
+        for client in ("lyrebird", "obfs4proxy"):   # lyrebird also does webtunnel
+            if pk.name(client):
+                pk.try_install([client])
+            if bridges.pt_binary()[0]:
+                break
     if mode == "auto" and not refresh:
         bad = set(state.get("bad_bridges", []))
         saved = [l for l in state.get("bridges", [])
@@ -201,7 +206,8 @@ def resolve_bridges(settings: Settings, pk, state: dict, refresh: bool = False) 
         alive = [l for l in saved if bridges.works(bridges.parse_line(l))]
         if alive:
             return alive
-    lines = bridges.select(mode, settings.bridge_lines, state.get("bad_bridges", []))
+    pool = bundle.bridges if (bundle is not None and mode == "auto") else None
+    lines = bridges.select(mode, settings.bridge_lines, state.get("bad_bridges", []), pool)
     state["bridges"] = lines
     return lines
 
@@ -389,7 +395,13 @@ def install(args) -> int:
     confirm(summary_lines(settings, services), args.yes)
 
     # ---- packages
-    pk = Packages(distro, state)
+    bundle = offline.stage(repo, distro)
+    if bundle is None:
+        warn("no offline package bundle: packages are downloaded directly, so the hosting "
+             "provider can see this server install tor. Build one on your own computer with "
+             "'python3 wizard.py bundle --target %s:%s' to avoid that"
+             % (distro.id, distro.fields.get("VERSION_ID", "?")))
+    pk = Packages(distro, state, bundle=bundle)
     if distro.is_el:
         pk.ensure_epel()
     tor_preinstalled = pk.installed("tor")
@@ -516,6 +528,8 @@ def install(args) -> int:
         services.enable(TIMER_WATCHDOG, now=True)
         if settings.host("auto_updates"):
             services.enable(TIMER_UPDATE, now=True)
+            if settings.host("updates_via_tor"):
+                _disable_direct_updaters(services, state)
         else:
             services.disable(TIMER_UPDATE)
     else:
@@ -590,6 +604,28 @@ def _disable_distro_tor(services: Services, state: dict) -> None:
             services.disable(unit, now=True)
             state.setdefault("disabled_units", []).append(unit)
             info("disabled the distribution's default tor service (%s); onionlab uses its own" % unit)
+
+
+# The distribution's own update timers fetch directly (and, with the Tor
+# Project repository configured, would contact torproject.org daily).
+# onionlab-update replaces them, through Tor; uninstall re-enables them.
+DIRECT_UPDATERS = ("apt-daily.timer", "apt-daily-upgrade.timer", "dnf-makecache.timer",
+                   "dnf5-makecache.timer", "dnf-automatic.timer", "dnf-automatic-install.timer",
+                   "unattended-upgrades.service")
+
+
+def _disable_direct_updaters(services: Services, state: dict) -> None:
+    for unit in DIRECT_UPDATERS:
+        # "alias" (e.g. Fedora's dnf5-makecache.timer -> dnf-makecache.timer)
+        # follows its target; only real units are switched off and recorded.
+        enabled = run(["systemctl", "is-enabled", unit], check=False).stdout.strip()
+        if enabled in ("enabled", "enabled-runtime") or (
+                enabled not in ("alias", "") and services.is_active(unit)):
+            services.disable(unit, now=True)
+            disabled = state.setdefault("disabled_units", [])
+            if unit not in disabled:
+                disabled.append(unit)
+            info("disabled %s (it would update directly; onionlab updates through Tor)" % unit)
 
 
 def _disable_firewall(services: Services, state: dict) -> None:
