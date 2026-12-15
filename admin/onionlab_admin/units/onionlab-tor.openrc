@@ -1,0 +1,30 @@
+#!/sbin/openrc-run
+# onionlab: dedicated Tor instance hosting the onion service (OpenRC)
+
+name="onionlab-tor"
+description="onionlab dedicated tor instance"
+command="@TOR@"
+command_args="--defaults-torrc /dev/null -f /etc/onionlab/torrc --RunAsDaemon 0"
+command_user="onionlab-tor:onionlab-tor"
+supervisor="supervise-daemon"
+respawn_delay=5
+respawn_max=0
+extra_started_commands="reload"
+
+depend() {
+  need net
+  after firewall ntpd chronyd
+  use logger dns
+}
+
+start_pre() {
+  checkpath -d -m 0700 -o onionlab-tor:onionlab-tor /var/lib/onionlab-tor
+  checkpath -d -m 0700 -o onionlab-tor:onionlab-tor /run/onionlab-tor
+  su -s /bin/sh onionlab-tor -c "@TOR@ --defaults-torrc /dev/null -f /etc/onionlab/torrc --verify-config --hush" >/dev/null
+}
+
+reload() {
+  ebegin "Reloading ${name}"
+  supervise-daemon "${RC_SVCNAME}" --signal HUP
+  eend $?
+}

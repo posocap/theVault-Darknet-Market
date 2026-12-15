@@ -1,0 +1,163 @@
+#!/bin/sh
+# End-to-end test, run as root INSIDE a disposable systemd container
+# (see run.sh). Exercises a real install against the live Tor network.
+#
+# Env: EXTRA_INSTALL_ARGS (optional)
+set -eu
+
+SRC=/src
+CLIENT_DIR=/tmp/client-tor
+pass() { printf '\033[32mPASS\033[0m %s\n' "$*"; }
+fail() { printf '\033[31mFAIL\033[0m %s\n' "$*"; exit 1; }
+step() { printf '\n==== %s\n' "$*"; }
+
+client_tor() {   # $1 = auth dir (may be empty): a SEPARATE tor acting as visitor
+  stop_client_tor
+  mkdir -p "$CLIENT_DIR/data" && chmod 700 "$CLIENT_DIR/data"
+  set -- --SocksPort 39050 --DataDirectory "$CLIENT_DIR/data" --RunAsDaemon 1 \
+         --PidFile "$CLIENT_DIR/pid" --Log "notice file $CLIENT_DIR/log" ${1:+--ClientOnionAuthDir "$1"}
+  tor --defaults-torrc /dev/null --ignore-missing-torrc -f /nonexistent "$@" >/dev/null
+  i=0
+  until grep -q "Bootstrapped 100%" "$CLIENT_DIR/log" 2>/dev/null; do
+    i=$((i + 1)); [ $i -lt 180 ] || fail "client tor did not bootstrap"; sleep 1
+  done
+}
+stop_client_tor() {
+  [ -f "$CLIENT_DIR/pid" ] && kill "$(cat "$CLIENT_DIR/pid")" 2>/dev/null || true
+  sleep 1; rm -rf "$CLIENT_DIR/pid"
+}
+fetch() {        # fetch $1 through the client tor; retries cover descriptor propagation
+  n=0
+  while [ $n -lt 6 ]; do
+    if curl -sS --max-time 90 --socks5-hostname 127.0.0.1:39050 -o /tmp/page -w '%{http_code}' "$1" \
+        > /tmp/code 2>/tmp/curlerr && [ "$(cat /tmp/code)" = 200 ]; then return 0; fi
+    n=$((n + 1)); sleep 10
+  done
+  return 1
+}
+
+step "authorized key for root (so SSH hardening can disable passwords)"
+mkdir -p /root/.ssh && chmod 700 /root/.ssh
+echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIF8eNLcJ1Wkx3oX9WkxG2tXvYFq2v7n4lE0Yq8j3Jm1Q test@ci" \
+  > /root/.ssh/authorized_keys
+command -v ssh-keygen >/dev/null && ssh-keygen -A >/dev/null 2>&1 || true
+
+step "install (non-interactive, quiet)"
+# shellcheck disable=SC2086
+"$SRC/install.sh" -y -q ${EXTRA_INSTALL_ARGS:-} > /tmp/install.out 2>&1 || { cat /tmp/install.out; fail "install"; }
+URL=$(grep -m1 '^http://' /tmp/install.out) || { cat /tmp/install.out; fail "no URL printed"; }
+ADDR=${URL#http://}
+pass "installed: $URL"
+
+step "status"
+onionlab status || fail "status reported failures"
+pass "status clean"
+
+step "hardening properties"
+[ "$(systemctl show -p IPAddressDeny --value onionlab-app)" != "" ] || fail "app IPAddressDeny missing"
+[ "$(stat -c %U /var/lib/onionlab-tor/hs)" = onionlab-tor ] || fail "hs dir owner"
+[ "$(stat -c %a /var/lib/onionlab-tor/hs)" = 700 ] || fail "hs dir mode"
+if ss -Htln 2>/dev/null | awk '{print $4}' | grep -v -E '^(127\.0\.0\.1|\[::1\]):' | grep -q ':8085$'; then
+  fail "app listens publicly"
+fi
+nft list table inet onionlab >/dev/null 2>&1 && pass "firewall table loaded" || fail "firewall missing"
+if command -v sshd >/dev/null; then
+  sshd -T 2>/dev/null | grep -qi '^passwordauthentication no' && pass "ssh passwords disabled" \
+    || fail "ssh hardening not effective"
+fi
+curl -s -D - -o /dev/null http://127.0.0.1:8085/ | grep -qi '^server:' && fail "Server header leaked"
+pass "no Server header; app loopback-only"
+
+step "distribution's own tor service stays off"
+# Debian's tor-generator links tor@default under tor.service.wants (shown as
+# "enabled-runtime"); it can only start via tor.service, so that must be off.
+for u in tor.service tor@default.service; do
+  systemctl is-active --quiet "$u" 2>/dev/null && fail "$u is running (the default client tor must be off)"
+done
+[ "$(systemctl is-enabled tor.service 2>/dev/null)" = enabled ] && fail "tor.service enabled at boot"
+pass "no default client tor running"
+
+step "watchdog and update units run under their own sandbox"
+systemctl start onionlab-watchdog.service || { journalctl -u onionlab-watchdog -n 20 --no-pager; fail "watchdog unit"; }
+pass "watchdog unit ran clean"
+
+step "reachability from a separate tor client over the real network"
+client_tor ""
+fetch "$URL/" || { cat /tmp/curlerr; fail "onion not reachable"; }
+grep -q "Hello, world." /tmp/page && pass "hello world served over tor" || fail "unexpected page"
+
+step "client authorization: unauthorized clients are refused"
+onionlab client-auth add --name ci > /tmp/ca.out || { cat /tmp/ca.out; fail "client-auth add"; }
+PRIV=$(sed -n 's/.*descriptor:x25519:\([A-Z2-7]*\).*/\1/p' /tmp/ca.out | head -1)
+[ -n "$PRIV" ] || fail "no private key printed"
+client_tor ""     # fresh client: no cached descriptor, no key
+if curl -sS --max-time 90 --socks5-hostname 127.0.0.1:39050 "$URL/" >/dev/null 2>&1; then
+  fail "service reachable WITHOUT client authorization"
+fi
+pass "unauthorized client refused"
+mkdir -p /tmp/auth && chmod 700 /tmp/auth
+echo "${ADDR%.onion}:descriptor:x25519:$PRIV" > /tmp/auth/ci.auth_private
+client_tor /tmp/auth
+fetch "$URL/" || { cat /tmp/curlerr; fail "authorized client could not connect"; }
+pass "authorized client served"
+onionlab client-auth remove ci --yes >/dev/null
+stop_client_tor
+
+step "watchdog heals a dead app and a dead tor"
+systemctl kill -s KILL onionlab-app; sleep 1
+systemctl stop onionlab-app
+onionlab check --heal --quiet || true
+systemctl is-active --quiet onionlab-app && pass "app restarted" || fail "app not healed"
+systemctl stop onionlab-tor
+onionlab check --heal --quiet || true
+systemctl is-active --quiet onionlab-tor && pass "tor restarted" || fail "tor not healed"
+i=0; until onionlab status -q >/dev/null 2>&1; do i=$((i+1)); [ $i -lt 120 ] || fail "not healthy after heal"; sleep 3; done
+pass "healthy again after heal"
+
+step "firewall flushed by another tool is restored"
+nft delete table inet onionlab
+onionlab check --heal --quiet || true
+nft list table inet onionlab >/dev/null 2>&1 && pass "firewall restored" || fail "firewall not restored"
+
+step "re-run installer is idempotent"
+"$SRC/install.sh" -y -q ${EXTRA_INSTALL_ARGS:-} > /tmp/install2.out 2>&1 || { cat /tmp/install2.out; fail "re-install"; }
+grep -q "^$URL\$" /tmp/install2.out && pass "same address after re-run" || fail "address changed"
+
+step "identity export / import (the vanity-address path)"
+onionlab identity export /tmp/id-orig >/dev/null
+[ "$(cat /tmp/id-orig/hostname)" = "$ADDR" ] || fail "export hostname mismatch"
+# A fresh identity in tor's own format (exactly what mkp224o writes).
+mkdir -p /tmp/newid/data /tmp/newid/hs && chmod 700 /tmp/newid/data /tmp/newid/hs
+timeout 15 tor --defaults-torrc /dev/null --ignore-missing-torrc -f /nonexistent --SocksPort 0 \
+  --DisableNetwork 1 --DataDirectory /tmp/newid/data --HiddenServiceDir /tmp/newid/hs \
+  --HiddenServicePort "80 127.0.0.1:9" >/dev/null 2>&1 || true
+NEW=$(cat /tmp/newid/hs/hostname)
+onionlab identity import /tmp/newid/hs --yes > /tmp/imp.out 2>&1 || { cat /tmp/imp.out; fail "import"; }
+[ "$(onionlab address)" = "http://$NEW" ] || fail "address not switched"
+client_tor ""
+fetch "http://$NEW/" || { cat /tmp/curlerr; fail "imported identity not reachable"; }
+pass "imported identity published and reachable: $NEW"
+stop_client_tor
+onionlab identity import /tmp/id-orig --yes >/dev/null || fail "re-import original"
+[ "$(onionlab address)" = "$URL" ] && pass "original identity restored" || fail "restore"
+printf 'x' >> /tmp/newid/hs/hs_ed25519_secret_key
+onionlab identity import /tmp/newid/hs --yes >/dev/null 2>&1 && fail "corrupt key accepted"
+pass "corrupt key rejected"
+
+step "uninstall keeps identity; reinstall restores the same address"
+onionlab uninstall -y >/dev/null
+for u in onionlab-tor onionlab-app; do id "$u" >/dev/null 2>&1 && fail "user $u left behind"; done
+nft list table inet onionlab >/dev/null 2>&1 && fail "firewall left behind"
+[ ! -e /etc/ssh/sshd_config.d/10-onionlab-hardening.conf ] || fail "sshd drop-in left behind"
+[ ! -e /etc/systemd/system/onionlab-tor.service ] || fail "unit left behind"
+[ ! -e /var/log/onionlab ] || fail "logs left behind"
+"$SRC/install.sh" -y -q ${EXTRA_INSTALL_ARGS:-} > /tmp/install3.out 2>&1 || { cat /tmp/install3.out; fail "reinstall"; }
+grep -q "^$URL\$" /tmp/install3.out && pass "identity preserved across uninstall" || fail "identity lost"
+
+step "purge"
+onionlab uninstall -y --purge --remove-packages >/dev/null
+[ ! -e /var/lib/onionlab-tor ] || fail "identity not purged"
+hash -r 2>/dev/null || true   # dash caches command paths: forget the removed binary
+command -v tor >/dev/null 2>&1 && fail "tor package not removed"
+pass "purged"
+printf '\nALL TESTS PASSED\n'

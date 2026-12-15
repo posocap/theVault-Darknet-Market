@@ -1,0 +1,7 @@
+# Alpine with OpenRC under busybox init (no systemd).
+FROM docker.io/library/alpine:3.22
+RUN apk add --no-cache openrc busybox-openrc curl openssh iproute2 \
+ && sed -i -e 's/^#\?rc_sys=.*/rc_sys="docker"/' -e 's/^#\?rc_provide=.*/rc_provide="loopback net"/' /etc/rc.conf \
+ && sed -i '/getty/d' /etc/inittab \
+ && rc-update add sshd default && ssh-keygen -A
+CMD ["/sbin/init"]

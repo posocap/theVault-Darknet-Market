@@ -1,0 +1,4 @@
+FROM docker.io/library/rockylinux:9
+RUN dnf install -y -q systemd openssh-server procps-ng iproute && dnf clean all && systemctl enable sshd
+STOPSIGNAL SIGRTMIN+3
+CMD ["/sbin/init"]

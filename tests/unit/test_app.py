@@ -1,0 +1,413 @@
+"""Unit tests for the web app (stdlib unittest; run: python3 -m unittest discover tests/unit)."""
+
+import base64
+import io
+import os
+import random
+import socket
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import zlib
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(ROOT, "app"))
+
+from onionlab_app import server, web  # noqa: E402
+from onionlab_app.auth import sqlite as auth_sqlite  # noqa: E402
+from onionlab_app.captcha import simple  # noqa: E402
+from onionlab_app.config import build  # noqa: E402
+
+
+def write(path, text):
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+
+
+# ======================================================================= server
+
+class ParseHeadTests(unittest.TestCase):
+    L = server.Limits()
+
+    def parse(self, raw):
+        return server.parse_head(raw.encode("latin-1"), self.L)
+
+    def status(self, raw):
+        with self.assertRaises(server.HttpError) as cm:
+            self.parse(raw)
+        return cm.exception.status
+
+    def test_valid(self):
+        method, target, version, headers = self.parse("GET /a?b=1 HTTP/1.1\r\nHost: x\r\nX-A: 1")
+        self.assertEqual((method, target, version, headers["host"]), ("GET", "/a?b=1", "HTTP/1.1", "x"))
+
+    def test_rejections(self):
+        self.assertEqual(self.status("GET / HTTP/1.1"), 400)                       # no Host
+        self.assertEqual(self.status("PUT / HTTP/1.1\r\nHost: x"), 501)
+        self.assertEqual(self.status("GET / HTTP/2.0\r\nHost: x"), 505)
+        self.assertEqual(self.status("GET http://evil/ HTTP/1.1\r\nHost: x"), 400)  # absolute-form
+        self.assertEqual(self.status("GET //x HTTP/1.1\r\nHost: x"), 400)
+        self.assertEqual(self.status("GET /a b HTTP/1.1\r\nHost: x"), 400)
+        self.assertEqual(self.status("GET / HTTP/1.1\r\nHost: x\r\n folded"), 400)   # obs-fold
+        self.assertEqual(self.status("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nContent-Length: 2"), 400)
+        self.assertEqual(self.status("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked"), 501)
+        self.assertEqual(self.status("GET /%s HTTP/1.1\r\nHost: x" % ("a" * 5000)), 414)
+        self.assertEqual(self.status("GET / HTTP/1.1\r\nHost: x\r\n" + "\r\n".join("H%d: v" % i for i in range(100))), 431)
+        self.assertEqual(self.status("GET / HTTP/1.1\r\nHost: x\r\nBad Name: v"), 400)
+
+
+class ProxyProtocolTests(unittest.TestCase):
+    def test_tor_circuit_id(self):
+        self.assertEqual(server.parse_proxy_v1(b"PROXY TCP6 fc00:dead:beef:4dad::0:2a ::1 65535 42"), 42)
+        self.assertEqual(server.parse_proxy_v1(b"PROXY TCP6 fc00:dead:beef:4dad::1:0 ::1 65535 42"), 65536)
+
+    def test_unknown_and_bad(self):
+        self.assertIsNone(server.parse_proxy_v1(b"PROXY UNKNOWN"))
+        for bad in (b"PROXY TCP6 nope ::1 1 2", b"PROXY TCP9 ::1 ::1 1 2", b"PROXY TCP6 ::1 ::1 1 99999"):
+            with self.assertRaises(ValueError):
+                server.parse_proxy_v1(bad)
+
+
+class RateLimiterTests(unittest.TestCase):
+    def test_burst_then_refill(self):
+        rl = server.RateLimiter(rate=50, burst=3)
+        self.assertEqual([rl.allow("c") for _ in range(4)], [True, True, True, False])
+        self.assertTrue(rl.allow("other"))
+        time.sleep(0.05)
+        self.assertTrue(rl.allow("c"))
+
+    def test_bounded(self):
+        rl = server.RateLimiter(rate=1, burst=1, max_keys=10)
+        for i in range(100):
+            rl.allow(i)
+        self.assertLessEqual(len(rl._buckets), 10)
+
+
+def echo_app(environ, start_response):
+    body = ("%s %s %s %s" % (environ["REQUEST_METHOD"], environ["PATH_INFO"],
+                             environ.get("onionlab.circuit_id"),
+                             environ["wsgi.input"].read().decode())).encode()
+    start_response("200 OK", [("Content-Type", "text/plain"), ("Server", "leaky/1.0"),
+                              ("Date", "Mon, 01 Jan 2024 00:00:00 GMT")])
+    return [body]
+
+
+class LiveServerTests(unittest.TestCase):
+    def setUp(self):
+        limits = server.Limits(head_timeout=0.5, body_timeout=0.5, max_connections=4,
+                               rate_per_second=1000, rate_burst=1000, max_body_bytes=100)
+        self.srv = server.Server(echo_app, "127.0.0.1", 0, limits, proxy_protocol=True)
+        self.srv.bind()
+        self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.thread.join(2)
+
+    def raw(self, data: bytes, timeout=3.0) -> bytes:
+        with socket.create_connection(("127.0.0.1", self.srv.port), timeout=timeout) as s:
+            s.sendall(data)
+            chunks = []
+            while True:
+                try:
+                    chunk = s.recv(4096)
+                except socket.timeout:
+                    break
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            return b"".join(chunks)
+
+    def test_get_with_proxy_and_no_fingerprint_headers(self):
+        resp = self.raw(b"PROXY TCP6 fc00:dead:beef:4dad::0:7 ::1 65535 42\r\n"
+                        b"GET /hi HTTP/1.1\r\nHost: x\r\n\r\n")
+        head, _, body = resp.partition(b"\r\n\r\n")
+        self.assertTrue(head.startswith(b"HTTP/1.1 200"))
+        self.assertEqual(body, b"GET /hi 7 ")
+        self.assertNotIn(b"Server:", head)
+        self.assertNotIn(b"Date:", head)
+        self.assertIn(b"Connection: close", head)
+
+    def test_local_client_without_proxy_header(self):
+        resp = self.raw(b"GET / HTTP/1.0\r\n\r\n")
+        self.assertIn(b"GET / None", resp)
+
+    def test_head_has_no_body(self):
+        resp = self.raw(b"HEAD /x HTTP/1.1\r\nHost: x\r\n\r\n")
+        self.assertTrue(resp.endswith(b"\r\n\r\n"))
+        self.assertIn(b"Content-Length: 13", resp)  # len("HEAD /x None ")
+
+    def test_post(self):
+        resp = self.raw(b"POST /f HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabc")
+        self.assertTrue(resp.endswith(b"POST /f None abc"))
+        self.assertIn(b" 411 ", self.raw(b"POST /f HTTP/1.1\r\nHost: x\r\n\r\n"))
+        self.assertIn(b" 413 ", self.raw(b"POST /f HTTP/1.1\r\nHost: x\r\nContent-Length: 500\r\n\r\n"))
+
+    def test_slowloris_is_cut_off(self):
+        start = time.monotonic()
+        with socket.create_connection(("127.0.0.1", self.srv.port), timeout=5) as s:
+            s.sendall(b"GET / HTTP/1.1\r\n")
+            for _ in range(10):
+                time.sleep(0.1)
+                try:
+                    s.sendall(b"X")
+                except OSError:
+                    break
+            data = s.recv(100)
+        self.assertEqual(data, b"")              # closed silently
+        self.assertLess(time.monotonic() - start, 2.5)
+
+    def test_connection_cap_sheds_load(self):
+        held = [socket.create_connection(("127.0.0.1", self.srv.port)) for _ in range(4)]
+        time.sleep(0.1)
+        try:
+            extra = socket.create_connection(("127.0.0.1", self.srv.port), timeout=2)
+            extra.sendall(b"GET / HTTP/1.0\r\n\r\n")
+            self.assertEqual(extra.recv(100), b"")
+            extra.close()
+        finally:
+            for s in held:
+                s.close()
+
+    def test_bad_proxy_line_closed(self):
+        self.assertEqual(self.raw(b"PROXY garbage here\r\nGET / HTTP/1.0\r\n\r\n"), b"")
+
+    def test_rate_limit_per_circuit(self):
+        self.srv.rate_limiter = server.RateLimiter(rate=0.001, burst=2)
+        req = b"PROXY TCP6 fc00:dead:beef:4dad::0:9 ::1 65535 42\r\nGET / HTTP/1.0\r\n\r\n"
+        codes = [self.raw(req)[9:12] for _ in range(3)]
+        self.assertEqual(codes, [b"200", b"200", b"429"])
+        other = b"PROXY TCP6 fc00:dead:beef:4dad::0:a ::1 65535 42\r\nGET / HTTP/1.0\r\n\r\n"
+        self.assertEqual(self.raw(other)[9:12], b"200")
+
+
+# ======================================================================= web
+
+class WebTests(unittest.TestCase):
+    def test_static_files_refuse_escape(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "pub", "sub"))
+            write(os.path.join(d, "secret.txt"), "s")
+            write(os.path.join(d, "pub", "a.css"), "a")
+            write(os.path.join(d, "pub", ".hidden"), "h")
+            write(os.path.join(d, "pub", "sub", "index.html"), "i")
+            os.symlink(os.path.join(d, "secret.txt"), os.path.join(d, "pub", "link.txt"))
+            files = web.StaticFiles(os.path.join(d, "pub"))
+            self.assertIsNotNone(files.response("a.css"))
+            self.assertEqual(files.response("sub/").body, b"i")
+            for bad in ("../secret.txt", "sub/../../secret.txt", ".hidden", "link.txt", "a.css\x00"):
+                self.assertIsNone(files.response(bad), bad)
+
+    def test_templates_escape(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(os.path.join(d, "t.html"), "<p>$x</p>$y")
+            t = web.Templates([d])
+            self.assertEqual(t.render("t.html", x="<script>", y=web.Markup("<b>")),
+                             "<p>&lt;script&gt;</p><b>")
+
+    def test_csrf(self):
+        csrf = web.Csrf(b"k" * 32)
+        req = web.Request({"HTTP_COOKIE": ""})
+        cookies = []
+        token = csrf.token(req, cookies)
+        name, value = cookies[0]
+        good = web.Request({"REQUEST_METHOD": "POST", "HTTP_COOKIE": "%s=%s" % (name, value),
+                            "CONTENT_TYPE": "application/x-www-form-urlencoded",
+                            "CONTENT_LENGTH": str(len("csrf_token=" + token)),
+                            "wsgi.input": io.BytesIO(("csrf_token=" + token).encode())})
+        self.assertTrue(csrf.valid(good))
+        bad = web.Request({"REQUEST_METHOD": "POST", "HTTP_COOKIE": "%s=%s" % (name, value),
+                           "CONTENT_TYPE": "application/x-www-form-urlencoded",
+                           "CONTENT_LENGTH": "12", "wsgi.input": io.BytesIO(b"csrf_token=x")})
+        self.assertFalse(csrf.valid(bad))
+
+    def test_form_field_limit(self):
+        body = "&".join("f%d=1" % i for i in range(1000)).encode()
+        req = web.Request({"REQUEST_METHOD": "POST", "CONTENT_TYPE": "application/x-www-form-urlencoded",
+                           "CONTENT_LENGTH": str(len(body)), "wsgi.input": io.BytesIO(body)})
+        self.assertEqual(req.form, {})
+
+
+# ======================================================================= captcha
+
+class CaptchaTests(unittest.TestCase):
+    def setUp(self):
+        self.c = simple.SimpleImageCaptcha({"ttl_seconds": "60"}, "/nonexistent")
+
+    def _issue(self):
+        html = self.c.challenge()
+        cid = html.split('name="captcha_id" value="')[1].split('"')[0]
+        return cid, self.c._pending[cid][0]
+
+    def test_single_use(self):
+        cid, answer = self._issue()
+        self.assertTrue(self.c.verify({"captcha_id": cid, "captcha_answer": answer.lower()}))
+        self.assertFalse(self.c.verify({"captcha_id": cid, "captcha_answer": answer}))
+
+    def test_wrong_answer_burns_challenge(self):
+        cid, answer = self._issue()
+        self.assertFalse(self.c.verify({"captcha_id": cid, "captcha_answer": "XXXXX"}))
+        self.assertFalse(self.c.verify({"captcha_id": cid, "captcha_answer": answer}))
+
+    def test_expiry_and_bound(self):
+        cid, answer = self._issue()
+        a, seed, _exp = self.c._pending[cid]
+        self.c._pending[cid] = (a, seed, time.monotonic() - 1)   # expired
+        self.assertFalse(self.c.verify({"captcha_id": cid, "captcha_answer": answer}))
+        self.c.max_pending = 50
+        for _ in range(200):
+            self.c.challenge()
+        self.assertLessEqual(len(self.c._pending), 50)
+
+    def test_png_is_valid_and_stable(self):
+        png = simple.render_png("ACK79", random.Random(5))
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual(png, simple.render_png("ACK79", random.Random(5)))
+        idat = png[png.index(b"IDAT") + 4:png.index(b"IEND") - 8]
+        self.assertEqual(len(zlib.decompress(idat)), (simple.WIDTH + 1) * simple.HEIGHT)
+
+
+# ======================================================================= auth
+
+class AuthTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.a = auth_sqlite.SQLiteAuth({}, self.dir.name)
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def test_register_and_login(self):
+        self.assertIsNone(self.a.register("Alice_1", "correct horse battery"))
+        self.assertEqual(self.a.register("alice_1", "another password!"), "That username is taken.")
+        user = self.a.authenticate("ALICE_1", "correct horse battery")
+        self.assertEqual(user.username, "alice_1")
+        self.assertIsNone(self.a.authenticate("alice_1", "wrong password"))
+        self.assertIsNone(self.a.authenticate("nobody", "whatever"))
+
+    def test_validation(self):
+        self.assertIsNotNone(self.a.register("ab", "longenoughpw"))
+        self.assertIsNotNone(self.a.register("bad name", "longenoughpw"))
+        self.assertIsNotNone(self.a.register("bob", "short"))
+        self.assertIsNotNone(self.a.register("bobbybob", "BobbyBob  "[:8] + "  "))
+
+    def test_sessions(self):
+        self.a.register("carol", "a very good password")
+        user = self.a.authenticate("carol", "a very good password")
+        token = self.a.create_session(user)
+        self.assertEqual(self.a.session_user(token), user)
+        self.assertIsNone(self.a.session_user(token + "x"))
+        self.a.end_session(token)
+        self.assertIsNone(self.a.session_user(token))
+        token = self.a.create_session(user)
+        self.a.idle_timeout = -1
+        self.assertIsNone(self.a.session_user(token))
+
+    def test_tokens_hashed_at_rest(self):
+        self.a.register("dave", "a very good password")
+        token = self.a.create_session(self.a.authenticate("dave", "a very good password"))
+        with open(self.a.path, "rb") as fh:
+            self.assertNotIn(token.encode(), fh.read())
+
+    def test_hostile_hash_parameters_rejected(self):
+        salt = base64.b64encode(b"s" * 16).decode()
+        self.assertFalse(auth_sqlite.verify_password("x", "scrypt$30$8$1$%s$%s" % (salt, salt)))
+        self.assertFalse(auth_sqlite.verify_password("x", "garbage"))
+
+
+# ======================================================================= demo site flow
+
+class DemoFlowTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.app, _cfg = build(None, os.path.join(self.dir.name, "site"), self.dir.name)
+        self.cookies = {}
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def call(self, method, path, form=None):
+        body = "&".join("%s=%s" % (k, v) for k, v in (form or {}).items()).encode()
+        environ = {"REQUEST_METHOD": method, "PATH_INFO": path, "QUERY_STRING": "",
+                   "HTTP_COOKIE": "; ".join("%s=%s" % kv for kv in self.cookies.items()),
+                   "CONTENT_TYPE": "application/x-www-form-urlencoded",
+                   "CONTENT_LENGTH": str(len(body)), "wsgi.input": io.BytesIO(body)}
+        captured = {}
+
+        def start_response(status, headers):
+            captured["status"], captured["headers"] = int(status[:3]), headers
+
+        out = b"".join(self.app(environ, start_response)).decode()
+        for k, v in captured["headers"]:
+            if k == "Set-Cookie":
+                name, value = v.split(";")[0].split("=", 1)
+                if "Max-Age=0" in v:
+                    self.cookies.pop(name, None)
+                else:
+                    self.cookies[name] = value
+        return captured["status"], dict(captured["headers"]), out
+
+    def form_fields(self, page):
+        token = page.split('name="csrf_token" value="')[1].split('"')[0]
+        cid = page.split('name="captcha_id" value="')[1].split('"')[0]
+        answer = self.app_captcha()._pending[cid][0]
+        return {"csrf_token": token, "captcha_id": cid, "captcha_answer": answer}
+
+    def app_captcha(self):
+        # The demo's captcha instance is reachable through the router's routes.
+        for prefix, _m, handler in self.app.router._prefix:
+            if prefix == "/captcha/":
+                return handler.__self__
+        raise AssertionError("captcha route missing")
+
+    def test_full_flow(self):
+        status, headers, page = self.call("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn("Hello, world.", page)
+        self.assertIn("default-src 'none'", headers["Content-Security-Policy"])
+
+        _s, _h, page = self.call("GET", "/register")
+        fields = self.form_fields(page)
+        fields.update(username="erin", password="a strong passphrase", password_confirm="a strong passphrase")
+        status, headers, _ = self.call("POST", "/register", fields)
+        self.assertEqual((status, headers.get("Location")), (303, "/account"))
+        status, _h, page = self.call("GET", "/account")
+        self.assertEqual(status, 200)
+        self.assertIn("Hello, erin.", page)
+
+        token = page.split('name="csrf_token" value="')[1].split('"')[0]
+        self.call("POST", "/logout", {"csrf_token": token})
+        status, headers, _ = self.call("GET", "/account")
+        self.assertEqual((status, headers.get("Location")), (303, "/login"))
+
+        _s, _h, page = self.call("GET", "/login")
+        fields = self.form_fields(page)
+        fields.update(username="erin", password="wrong password!!")
+        status, _h, page = self.call("POST", "/login", fields)
+        self.assertEqual(status, 400)
+        self.assertIn("Invalid username or password.", page)
+
+    def test_csrf_and_captcha_enforced(self):
+        _s, _h, page = self.call("GET", "/register")
+        fields = self.form_fields(page)
+        fields.update(username="frank", password="a strong passphrase", password_confirm="a strong passphrase")
+        bad = dict(fields, csrf_token="nope")
+        self.assertEqual(self.call("POST", "/register", bad)[0], 400)
+        _s, _h, page = self.call("GET", "/register")
+        fields = self.form_fields(page)
+        fields.update(username="frank", password="a strong passphrase",
+                      password_confirm="a strong passphrase", captcha_answer="WRONG")
+        status, _h, page = self.call("POST", "/register", fields)
+        self.assertEqual(status, 400)
+        self.assertIn("did not match", page)
+
+    def test_404_and_405(self):
+        self.assertEqual(self.call("GET", "/nope")[0], 404)
+        self.assertEqual(self.call("POST", "/")[0], 405)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,5 @@
+FROM docker.io/library/archlinux:latest
+RUN pacman -Syu --noconfirm --needed systemd openssh procps-ng iproute2 && pacman -Scc --noconfirm \
+ && systemctl enable sshd
+STOPSIGNAL SIGRTMIN+3
+CMD ["/usr/lib/systemd/systemd"]

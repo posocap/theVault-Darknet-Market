@@ -1,110 +1,135 @@
 # onionlab
 
-Fully automated, cross-distro installer for a Tor v3 hidden-service test
-experiment. One command turns a fresh Debian/Ubuntu, Fedora/RHEL, Arch,
-openSUSE or Alpine machine into a working onion service running a
-diagnostics web app — reachable by tor browser or headlessly via
-`curl` through the local SOCKS proxy.
+One command turns a fresh Linux VPS into a hardened Tor v3 onion service:
+a demo site (hello world, captcha-protected registration and sign-in) on a
+dedicated, sandboxed tor instance, plus host hardening (firewall, SSH,
+automatic updates, time sync). Every part of the site is replaceable —
+customize your copy locally with the wizard, then deploy.
 
-## Design goals
+Supported: Debian 12/13, Ubuntu 22.04/24.04 (and derivatives), Fedora,
+RHEL/Rocky/Alma 9+ (via EPEL), Arch, openSUSE, Alpine. systemd or OpenRC.
+Python ≥ 3.9 (installed automatically if missing).
 
-- **Fully automated** — one script, no prompts when run non-interactively,
-  post-install self-test proves the full onion path works.
-- **Cross-distro** — deb, rpm, pacman, zypper and apk are handled; systemd
-  and OpenRC are both supported. On deb-family systems tor is installed
-  from the official Tor Project repository so it stays current.
-- **Quiet** — progress goes to `/var/log/onionlab-install.log`; the app logs
-  errors only to journald. `--quiet` prints just the onion URL.
-- **SOTA & hardened** — v3 onion services only, systemd unit sandboxed
-  (ProtectSystem=strict, MemoryDenyWriteExecute, SystemCallFilter, no
-  capabilities), app runs as an unprivileged system user in a private tmp.
-- **Great error handling** — `set -Eeuo pipefail`, ERR trap with line numbers,
-  retry with backoff, tor journal excerpt on failure, layered `doctor`.
+## Quick start
 
-## Quickstart
+On your computer (optional, but this is where you make it yours):
 
 ```sh
-git clone <this-repo> onionlab && cd onionlab
-sudo ./install.sh                 # interactive
-sudo ./install.sh -y -q           # unattended; prints only the onion URL
-sudo ./install.sh --ssh           # also expose local SSH over the onion
-sudo ./install.sh --token         # gate /diag + /selftest behind a random token
-sudo ./install.sh --client-auth KEY   # restricted discovery (private service)
+python3 wizard.py            # choose site, captcha, accounts, hardening
+python3 wizard.py preview    # look at it on http://127.0.0.1:8080
 ```
 
-`--client-auth` takes the client's x25519 **public** auth key (52-char
-base32) or a full `descriptor:x25519:...` line; only clients holding the
-paired private key can then fetch the service descriptor at all. See
-[AUDIT.md](AUDIT.md) for the key-format details and caveats.
-
-After install, a watchdog timer re-checks the service every 10 minutes and
-restarts it (once) if the onion path breaks. `scripts/doctor.sh` runs a
-full health report on demand:
+On the server (copy the directory over, e.g. with `scp -r` or `git clone`):
 
 ```sh
-./scripts/doctor.sh
+sudo ./install.sh            # shows what it will do, asks once
+sudo ./install.sh -y -q      # unattended: prints only the onion URL
 ```
 
-## Test hidden service endpoints
+The installer is idempotent: re-run it after changing `config/onionlab.ini`
+or `site/` to apply the changes. It keeps the same onion address.
 
-The service listens only on `127.0.0.1:8085`, fronted by tor on port 80 of
-the onion address. All endpoints work in a browser (tor browser) or headless:
-
-| endpoint     | purpose                                                      |
-|--------------|--------------------------------------------------------------|
-| `/`          | human dashboard: live JSON diagnostics, auto-refresh         |
-| `/healthz`   | liveness probe (`ok\n`) — use for monitoring                 |
-| `/diag`      | machine-readable JSON: tor bootstrap phase, circuit state,   |
-|              | uptime, load, memory, disk, onion address                    |
-| `/selftest`  | round-trip: the app fetches its own `/healthz` *through      |
-|              | tor's SocksPort*, proving the path end-to-end (returns 503   |
-|              | if broken)                                                   |
-
-Headless examples:
+## Day-to-day
 
 ```sh
-ONION=$(sudo cat /var/lib/tor/onionlab/hostname)
-curl --socks5-hostname 127.0.0.1:9050 "http://$ONION/diag" | jq .
-curl --socks5-hostname 127.0.0.1:9050 "http://$ONION/selftest"
+sudo onionlab status                  # health report (local checks only)
+sudo onionlab address                 # print the onion address
+sudo onionlab client-auth add         # make the service private; prints a key
+sudo onionlab client-auth list|remove NAME
+sudo onionlab update                  # tor + security updates now (also daily)
+sudo onionlab uninstall [--purge] [--remove-packages]
 ```
 
-## Staying up to date
+A watchdog (every 5 minutes) restarts what is broken, restarts tor after it
+was upgraded, and restores the firewall if another tool flushed it.
+
+## Private services (client authorization)
+
+`sudo onionlab client-auth add --name alice` generates a key pair, keeps
+only the public half on the server and prints the private half once. Give
+it to Alice: Tor Browser asks for it when she opens the address. Anyone
+without a key cannot even fetch the service descriptor. You can also pass
+an existing public key: `onionlab client-auth add --name bob <BASE32KEY>`,
+or authorize at install time with `--client-auth generate` / `--client-auth KEY`.
+
+Before tor loads client files, onionlab proves tor accepts every one of
+them (tor itself silently ignores bad files and would serve the site
+publicly); if it cannot, nothing is published.
+
+## Vanity addresses and identity backups
+
+Generate a vanity key **on your own computer** with
+[mkp224o](https://github.com/cathugger/mkp224o) (e.g. `mkp224o -n 1 -d keys mysite`),
+copy the resulting `mysite….onion/` directory to the server, then:
 
 ```sh
-sudo ./scripts/update.sh   # upgrade tor via the package manager, refresh
-                           # the app copy, restart, then run doctor
+sudo ./install.sh --identity ./mysite….onion/       # at install time, or later:
+sudo onionlab identity import ./mysite….onion/      # old key is backed up first
+sudo onionlab identity export /root/onion-backup    # back up the current identity
 ```
 
-## Uninstall
+The import derives the public key from the secret key and checks it
+against the address before touching the running service, and only reports
+success once tor has published the new address. Keep exported keys offline:
+whoever holds them can impersonate your service.
+
+## Bridges (hide Tor use from your hosting provider)
+
+`sudo ./install.sh --bridges auto` (or `[tor] bridges` in onionlab.ini) makes
+the service's tor reach the network through obfs4/webtunnel bridges, so the
+provider no longer sees connections to public Tor relays. `auto` fetches and
+tests bridges from bridges.torproject.org; `manual` uses lines you obtained
+yourself (most discreet; pair it with `[host] tor_repo = no`). Needs
+`lyrebird`/`obfs4proxy`, packaged on Debian/Ubuntu (via the Tor repository).
+The watchdog fetches fresh bridges if `auto` bridges stop working.
+
+## What the installer does
+
+| area | what | opt out |
+|------|------|---------|
+| tor | a **dedicated instance** (`onionlab-tor`): own user, data dir, unix control socket; `SocksPort 0` — it only hosts the service. The distribution's tor and `/etc/tor` are never touched. On Debian/Ubuntu tor comes from deb.torproject.org (signing key fingerprint verified). | `--no-tor-repo` |
+| DoS | intro-point rate limits, proof-of-work defense (tor ≥ 0.4.8), per-circuit stream limits, per-circuit HTTP rate limits, bounded connections, slowloris deadlines | `[tor]`, `[app]` in onionlab.ini |
+| app | runs as `onionlab-app` on 127.0.0.1 only, systemd sandbox that **blocks all non-loopback network access** | — |
+| firewall | nftables table `inet onionlab`: inbound default-deny, SSH stays open (configured ports and your current session's port are detected). Refuses to run if other public services would be cut off. | `--no-firewall`, `--allow-port` |
+| SSH | drop-in disabling password logins **only if** an admin account has an authorized key (never locks you out); validated with `sshd -t` | `--no-ssh-hardening` |
+| updates | daily: tor upgrade + the distribution's security updates; tor restarted when upgraded | `--no-auto-updates` |
+| time | enables chrony if no time sync runs (tor needs a correct clock) | `--no-time-sync` |
+| relay check | refuses to install on a host running a public Tor relay | `--allow-relay-host` |
+
+## Anonymity notes
+
+- The app sends no `Server` or `Date` header (no software banner, no clock
+  skew fingerprint), loads nothing from other sites, and has no outbound
+  network access at all.
+- Health checks never connect to the service through Tor (self-connections
+  form a recognizable circuit pattern); they use tor's control socket and
+  loopback only.
+- Anything else listening publicly on the server shares its IP address
+  with the service. `onionlab status` warns about such listeners.
+- Post-quantum: SSH prefers hybrid ML-KEM/NTRU Prime key exchange where
+  OpenSSH supports it; tor uses hybrid ML-KEM TLS to relays when built with
+  OpenSSL ≥ 3.5 (`onionlab status` tells you). Tor's circuit and onion-service
+  handshakes are not post-quantum yet — that comes with future tor releases,
+  which the update timer installs. Details: AUDIT.md §2.11.
+- onionlab protects the *service's* location. It does not protect you if
+  the server itself is compromised, from a global passive adversary, or
+  from what you publish. Read `site/README.md` before customizing.
+
+## Customizing
+
+See [site/README.md](site/README.md): replace the captcha, the account
+backend (e.g. your own database), the templates, or the whole site with any
+WSGI app — or serve a static website.
+
+## Development
 
 ```sh
-sudo ./uninstall.sh              # removes everything, keeps the onion identity
-sudo ./uninstall.sh --purge      # also destroys the onion private key
-sudo ./uninstall.sh --remove-tor # also uninstalls the tor package
+python3 -m unittest discover -s tests/unit        # fast unit tests
+tests/integration/run.sh debian                   # full install in a podman container,
+tests/integration/run.sh fedora                   # tested against the live Tor network
 ```
 
-## Troubleshooting
-
-- `./scripts/doctor.sh` checks, in order: tor daemon, version currency,
-  SocksPort, control-port cookie + bootstrap phase, onion address, HTTP
-  over tor, and (informational) tor exit connectivity.
-- Installer failures print the last 15 tor journal lines — port conflicts
-  in a pre-existing `torrc` are the most common cause; the onionlab config
-  lives in `/etc/tor/onionlab.torrc` included from `torrc`.
-- App issues: `journalctl -u onionlab -n 50`.
-
-## Security notes
-
-- The onion service is only reachable by someone holding the `.onion`
-  address; v3 descriptors are not distributed via rendezvous directories.
-  Add `--client-auth` for a truly private (restricted-discovery) service.
-- `/diag` exposes host details (hostname, kernel, memory, disk, tor
-  bootstrap state). Use `--token` and/or `--client-auth` if that is too
-  revealing for your deployment; `/healthz` stays open by design.
-- `--ssh` exposes your local sshd over the onion service; make sure key
-  auth is enforced before using it.
-- The app binds strictly to `127.0.0.1`; nothing is exposed on the LAN.
-- Design rationale, test evidence, and open issues: [AUDIT.md](AUDIT.md).
+Design notes, threat model and test evidence: [AUDIT.md](AUDIT.md).
 
 ## License
 

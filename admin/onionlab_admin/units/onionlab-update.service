@@ -1,0 +1,10 @@
+[Unit]
+Description=onionlab: tor and security updates
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=@PYTHON@ -I -B /usr/local/sbin/onionlab update --auto --quiet
+Nice=10
+IOSchedulingClass=idle

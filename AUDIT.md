@@ -1,303 +1,343 @@
-# AUDIT.md — handoff notes for external auditors
+# AUDIT.md — design, threat model and evidence (v0.2.0)
 
-This document is written for an AI (or human) auditor reviewing onionlab's
-design and implementation. It records the reasoning behind every significant
-decision, what was tested and how, and what remains open or assumed. Read it
-top-to-bottom before changing anything; several choices look odd until the
-constraints behind them are understood.
+Handoff document for reviewers. It supersedes the v0.1 notes: v0.2 is a
+redesign, and the v0.1 findings are closed by the table in §4. Read §2
+before changing anything: several choices exist because of a concrete
+failure mode, which is named.
 
----
+## 1. Scope and threat model
 
-## 1. What this project is
+**What it is:** an installer plus a small demo site (hello world, simple
+captcha, accounts) for a Tor v3 onion service on a single-purpose Linux
+VPS. The demo pieces are meant to be replaced by the operator (§3).
 
-A one-command installer that turns a fresh Linux machine into a Tor v3
-hidden-service test lab: tor plus a small stdlib-only diagnostics web app
-reachable only over the onion network, with layered self-diagnostics and
-self-healing. It is a test/experiment harness, not production infrastructure.
+**Protected:** the link between the onion address and the server's IP
+address, against visitors, other onion services, network observers short
+of a global passive adversary, and a compromised web application.
 
-**Threat model assumed:** a single-tenant machine, root-trusted operator, no
-physical adversary. The anonymity goal is that the onion service cannot be
-linked to the machine's public IP by network observers and is discoverable
-only by people who hold the address (optionally, only authorized clients).
-It is NOT a defense against a compromised host, a malicious operator, or a
-global passive adversary.
+**Not protected:** a compromised host or operator, a global passive
+adversary, the hosting provider (who sees the VPS and its Tor traffic
+volume), and content the operator publishes. Host hardening (§2.7) reduces
+host-compromise risk; it does not eliminate it.
 
-## 2. Architecture decisions and their reasoning
+## 2. Design decisions
 
-### D1 — stdlib-only Python app
-No pip, no venv, no supply-chain surface. `ThreadingHTTPServer` is adequate
-for a diagnostics service. Cost: the minimal SOCKS5 client in `hs-app.py` is
-hand-rolled (~40 lines). It was tested live (see §5) but is less battle-
-tested than a library would be. If you change it, re-run `/selftest`.
+### 2.1 A dedicated tor instance, not the system tor
+`onionlab-tor.service` runs tor as its own user `onionlab-tor` with
+`--defaults-torrc /dev/null -f /etc/onionlab/torrc`, data in
+`/var/lib/onionlab-tor`, and a unix control socket in `/run/onionlab-tor`.
+`/etc/tor` and the distribution's tor service are never modified.
 
-### D2 — tor config as a drop-in fragment, not direct torrc edits
-`/etc/tor/torrc.d/onionlab.conf` when the distro torrc already includes that
-directory (Fedora does); otherwise `/etc/tor/onionlab.torrc` plus one
-`%include` line appended to torrc. Rationale: zero clobbering of distro or
-user config, trivially reversible by uninstall. Debian/Ubuntu take the
-%include path; Fedora takes the drop-in path. Both were exercised.
+Why: v0.1 edited the system tor, which (a) clobbered or conflicted with any
+existing tor setup (duplicate ControlPort/SocksPort failures; Fedora's
+defaults-torrc option collisions), (b) could attach the service to a relay
+or a tor used by other software, and (c) needed a fragile three-layer
+fallback to let the app read tor's files. A private instance removes the
+whole class.
 
-### D3 — cookie placement: `/var/lib/tor/control.authcookie`
-Initial design put the cookie inside the HS dir. Live testing showed tor
-writes the control cookie *before* creating the HiddenServiceDir, so that
-path fails on a fresh install ("No such file or directory" in tor's log,
-then tor exits). The cookie now lives in the data dir root. Corollary: the
-installer must ensure `/var/lib/tor` exists *before* tor's first start —
-Debian's package pre-creates it, Fedora's does not (this killed tor on the
-first Fedora run). `prepare_data_dir()` handles it.
+`--defaults-torrc /dev/null` matters on Fedora: the compiled-in defaults file
+there sets `User toranon` and includes `/etc/torrc.d/*.conf`. (Note: tor
+accepts `/dev/null` for `--defaults-torrc` but **rejects** it for `-f`;
+use `--ignore-missing-torrc -f <nonexistent>` for an empty main config.)
 
-### D4 — the "readability problem" and its three-layer solution
-The app (user `onionlab`) must read tor's `hostname` and cookie files, but
-tor creates its data with restrictive perms under the daemon's own user,
-whose name and group vary: `debian-tor` (Debian), `tor` (Arch/Alpine),
-`toranon` (Fedora — discovered live; the unit file shows no `User=`, the
-`User toranon` directive hides in `/usr/share/tor/defaults-torrc`), or
-sometimes root with no group at all. The layered solution:
+On Debian/Ubuntu, installing the `tor` package auto-starts a client tor
+(`tor.service`/`tor@default.service`). If onionlab installed the package,
+it disables that unit (recorded in state; uninstall leaves it off because
+the machine never ran it before).
 
-1. **Group membership** (preferred): after tor starts, detect the group tor
-   actually stamps on its files (`detect_tor_group()` checks `/var/lib/tor`
-   then the cookie file, rejecting `root`), and give the app unit
-   `SupplementaryGroups=<group>`. Also `DataDirectoryGroupReadable 1`,
-   `HiddenServiceDirGroupReadable 1`, `CookieAuthFileGroupReadable 1` in the
-   tor fragment.
-2. **ACL fallback** (`ensure_hs_readable()`): if the app user still cannot
-   read the hostname, `setfacl` grants traversal on `/var/lib/tor` (easy to
-   miss: traversal needs `x` on *both* the data dir and the HS dir — this
-   was a live bug) and read on the files.
-3. **Copy fallback**: a world-readable copy of the hostname at
-   `/etc/onionlab/onion.address`, read by the app as a secondary candidate.
-   The address is derived from a persistent key, so a stale copy is still
-   the correct address unless the key was regenerated.
+### 2.2 `SocksPort 0`: the service's tor carries no client traffic
+Nothing on the machine can build circuits through the service's guards,
+so client traffic cannot be correlated with the service's circuits.
 
-`HiddenServiceDirGroupReadable 1` exists precisely for this; without it the
-HS dir is mode 0700 and *no* group trick works.
+### 2.3 No self-connections; health is read from the control socket
+v0.1 fetched `/healthz` *through the onion* every 10 minutes (watchdog) and
+on demand (`/selftest`). A service that regularly connects to itself creates
+a recognizable circuit pattern at its own guard. v0.2 uses only:
+`status/bootstrap-phase`, `status/circuit-established`,
+`hs/service/desc/id/<addr>` (the service's own current descriptor), and
+`HS_DESC UPLOADED` events during install and client-auth changes, plus a
+loopback HTTP request to the app. None generates network traffic.
 
-### D5 — watchdog with an install marker
-`onionlab-watchdog.timer` fires every 10 min and runs `scripts/watchdog.sh`:
-re-assert readability (tor rewrites its files on every restart), check the
-full path (tor active, app active, `/healthz` over the onion), restart once
-if broken, re-check, exit non-zero if still dead.
+Installation succeeds only after tor reports `HS_DESC UPLOADED` for the
+address, i.e. the descriptor actually reached the HSDirs.
 
-Two live bugs this design had, both fixed and worth remembering:
-- **It fired during install.** `OnBootSec=5min` is already in the past on any
-  running system, so enabling the timer fires it *immediately* — mid-install,
-  when the app legitimately isn't running yet. The watchdog then restarted
-  tor during its first bootstrap. Fixed with an install-completion marker:
-  the watchdog is inert until `/etc/onionlab/installed` exists (written only
-  after the installer's self-test passes).
-- **It would restart tor mid-bootstrap.** A tor that is active but still
-  bootstrapping is *normal* after any restart; restarting it again just
-  resets the (slow) bootstrap. The watchdog now treats "tor active +
-  bootstrap <100%" as healthy-enough and waits for the next cycle.
+### 2.4 Client authorization fails closed
+tor **ignores** unreadable or malformed `authorized_clients/*.auth` files
+with a warning and keeps serving: the service then becomes public. Verified
+empirically on tor 0.4.9.16:
+`[warn] Client authorization file … can't be read … Ignoring.` (v0.1 had
+exactly this bug: files were root-owned 0600, unreadable by the tor user.)
+Also, tor has no "Loaded N authorized clients" summary line; it logs one
+`Loaded a client authorization key file X.` per file, at *info* level only.
 
-### D6 — endpoints and what is gated
-- `/healthz` is always open: a liveness probe that needs auth is useless,
-  and it leaks nothing (`ok\n`).
-- `/diag` and `/selftest` optionally require a bearer token
-  (`install.sh --token`, stored root-only in `/etc/onionlab/onionlab.env`,
-  compared via `hmac.compare_digest`). `/diag` exposes host details
-  (hostname, kernel, memory, disk, tor bootstrap state) — exactly the point
-  of a diagnostics service, but only deploy it on an address you treat as
-  secret, or behind `--client-auth`, or with `--token`.
-- The dashboard fetches `/diag` with `location.search` forwarded, so
-  `http://<onion>/?token=...` works in a browser.
+Hence: before tor (re)loads client files, `tor.verify_clients_loadable()`
+starts a throwaway tor (`DisableNetwork 1`, as `onionlab-tor`, on a temp copy
+of **only** the client files — never the real keys, `Log info stdout`) and
+requires a "Loaded" line for every file and no client-auth warning.
+Otherwise the install/add aborts before anything is published.
+Because the cookie and control socket no longer live in the HS dir, the
+installer pre-creates `hs/authorized_clients/` *before* tor's first start,
+so a private service is never published without authorization, not even
+for one descriptor period.
 
-### D7 — anonymity/stealth measures (and their limits)
-- v3 onion services only (`HiddenServiceVersion 3`). v3 descriptors are
-  fetched via rendezvous by clients that already know the address; they are
-  not published to HSDir directories. Discoverability ≈ knowing the address.
-- **Client authorization** (`--client-auth <base32-pubkey>`, repeatable):
-  writes `descriptor:x25519:<key>` files into
-  `<HSdir>/authorized_clients/`. Format verified against the Tor Project
-  spec (`rend-spec`/`restricted-discovery`) — 52-char base32, x25519
-  *public* auth key of the client. With this on, even address-holders
-  without the paired private key cannot fetch the descriptor. Note: the
-  installer writes the file *after* tor created the HS dir, then restarts
-  tor. This path is implemented and unit-tested for format validation, but
-  **not yet exercised against a real authorized client** (§6, OQ-1).
-- Intro-point DoS defense enabled (`HiddenServiceEnableIntroDoSDefense 1`).
-- Everything binds `127.0.0.1` only (Socks, Control, app). Nothing listens
-  on a LAN interface. Verified with `ss -ltn`.
-- systemd unit sandboxing for the app: `ProtectSystem=strict`,
-  `MemoryDenyWriteExecute`, `SystemCallFilter=@system-service`, no
-  capabilities, `PrivateTmp`, `PrivateDevices`, `UMask=077`. The app needs
-  read access to tor's data dir, hence `ProtectSystem=strict` (read-only,
-  not black-holed) is the right choice, not `InaccessiblePaths`.
-- Quiet logging: the app logs errors only; installer logs to a 0600 file.
-  Tor's own logs stay at notice level. If your threat model includes
-  local log readers, rotate/shred `/var/log/onionlab-install.log` — the
-  onion address is in it.
-- **Not done (deliberately):** onion address rotation, multiple onion
-  service instances, `NumIntroductionPoints` tuning (defaults kept — fewer
-  intro points slightly reduce anonymity set/robustness trade-offs; leave
-  defaults unless you have a reason).
+Keys are validated exactly: 52 base32 chars that decode to 32 bytes with
+zero padding bits (last char `A` or `Q`). `client-auth add` generates the
+X25519 pair with OpenSSL and prints the private half once; it is never
+stored on the server.
 
-### D8 — "always up-to-date" strategy
-deb-family: official Tor Project apt repo (signing key fingerprint
-`A3C4F0F979CAA22CDBA8F512EE8CBC9E886DDD89` hardcoded; `--no-tor-repo`
-escapes hatch). rpm/pacman/zypper/apk: distro packages (Fedora's is
-current; Arch's is current; Debian's is not, hence the repo). `update.sh`
-upgrades tor via the package manager, refreshes the app copy from the repo
-checkout, restarts, then runs doctor. Not implemented: automated unattended
-upgrades scheduling — the host's own package automation should cover tor
-once the repo is configured.
+### 2.5 The app (`app/onionlab_app`)
+Standard-library WSGI stack:
 
-## 3. Bash traps encountered live (would have bitten a rewrite too)
+- `server.py`, a deliberately narrow HTTP/1.1 server for loopback-behind-tor:
+  one request per connection; hard *total* deadlines for head (10 s) and
+  body (15 s) (per-`recv` timeouts do not stop slowloris); bounded
+  connections (excess closed immediately); strict parsing (origin-form only,
+  no obs-fold, no duplicate Content-Length/Host, no Transfer-Encoding,
+  method allow-list, size limits). These close request-smuggling and
+  resource-exhaustion vectors.
+- PROXY protocol v1 from tor's `HiddenServiceExportCircuitID haproxy` gives a
+  per-circuit identity → per-circuit token-bucket rate limiting (LRU-bounded).
+  Local clients (the watchdog) connect without a PROXY line.
+- No `Server` or `Date` response headers (no banner; no clock-skew
+  fingerprint). No access log.
+- Strict CSP (`default-src 'none'`), `no-referrer`, frame denial, CORP/COOP.
+  No JavaScript anywhere: works at Tor Browser's "Safest" level.
+- Cookies: `HttpOnly; SameSite=Strict`, deliberately not `Secure` (plain
+  HTTP inside the onion; `Secure` breaks non-Tor-Browser clients).
+- CSRF: double-submit, HMAC-bound to a per-install secret.
 
-- `readonly VERSION="0.1.0"` + `. /etc/os-release` (which sets `VERSION=`)
-  → "readonly variable" death. Renamed to `ONIONLAB_VERSION`. Never use
-  common os-release variable names in shell that sources it.
-- `(( 0 )) && cmd` at the **end of a function** poisons the function's
-  return value; under `set -e` in the caller this aborts the script. A
-  `(( ENABLE_SSH )) && log ...` in `write_torrc` killed the installer on
-  the first real run. Rule used now: `if` form for arithmetic gates,
-  never `((x)) && cmd` in tail position.
-- `pkill -f <pattern>` where the pattern appears in the *invoking* command
-  line kills your own shell (hit three times during testing — including
-  once where the pattern legitimately matched the launcher line). Use PID
-  capture or the `[-]` bracket trick, and never launch+kill in the same
-  command line that spells the pattern.
-- `sudo ./script.sh` fails with "command not found" if the script lost its
-  exec bit — obvious, but it will look like a PATH problem.
+The systemd sandbox denies **all** non-loopback IP traffic
+(`IPAddressDeny=any`, `IPAddressAllow=localhost`), so even a compromised app
+cannot reveal the server's IP by connecting out. The app has no access to
+tor's files or control socket (v0.1's app held the control cookie, which
+allows `GETINFO address`).
 
-## 4. Cross-distro variance table (what actually differs)
+### 2.6 Captcha and accounts are plugins
+`CaptchaProvider` (`challenge`/`verify`/`routes`) and `AuthBackend`
+(`register`/`authenticate`/`create_session`/`session_user`/`end_session`)
+are loaded from `onionlab.ini` by short name or `module:Class` from `site/`.
 
-| aspect            | Debian/Ubuntu        | Fedora (tested)      | Arch      | Alpine     |
-|-------------------|----------------------|----------------------|-----------|------------|
-| tor user/group    | debian-tor           | toranon (in defaults-torrc, not the unit!) | tor | tor |
-| /var/lib/tor      | package pre-creates  | **nothing creates it** — installer must | package | package |
-| torrc drop-ins    | none — %include path | /etc/tor/torrc.d/*.conf already included | none | none |
-| init              | systemd              | systemd              | systemd   | OpenRC     |
-| tor currentness   | distro stale → use Tor repo | distro current | current   | current    |
+- Built-in captcha: 5 characters from a confusable-free alphabet rendered to
+  a grayscale PNG in pure Python (no JS/SVG). Answers server-side only,
+  single-use, expiring, store bounded; constant-time compare. The image is
+  deterministic per challenge, so reloading cannot be used to average out
+  noise. **Honest limit:** OCR-breakable; it raises spam cost, nothing more.
+- Built-in accounts: SQLite + scrypt (N=2^15, r=8, ~32 MiB), parameters
+  stored per hash and bounds-checked on verify (a tampered DB cannot DoS).
+  Hashing concurrency bounded. Unknown users hash a dummy (no timing
+  enumeration). Session tokens 256-bit, stored as SHA-256. Idle and
+  absolute expiry. Captcha is verified *before* hashing. No e-mail, no IPs.
 
-Only Debian/Ubuntu (via repo) and Fedora (live) have been exercised. Arch,
-Alpine, and the OpenRC paths are reasoned but **untested** (§6).
+### 2.7 Host hardening
+- **Firewall:** a self-contained nftables table `inet onionlab` (input
+  default-deny; established, loopback, essential ICMP/ICMPv6 incl. neighbor
+  discovery; DHCPv4/v6 replies, without which a DHCP VPS loses its address at
+  renewal; SSH ports). It coexists with firewalld/ufw/docker (separate
+  table; a drop in any base chain drops). Loaded by `onionlab-firewall.service`
+  ordered after nftables/firewalld/ufw (Debian's `nftables.service` runs
+  `flush ruleset`); the watchdog restores it if flushed. SSH ports =
+  `sshd -T` ports ∪ sshd listeners ∪ local ports of live sshd sessions ∪
+  `$SSH_CONNECTION`. The installer **refuses** if other public TCP
+  listeners exist (they would be cut off, and they share the IP) unless
+  `--allow-port`/`--no-firewall`. Kernels without nf_tables (OpenVZ/LXC
+  VPS) get a warning, not a failure.
+- **SSH:** a drop-in `10-onionlab-hardening.conf` (sorts before
+  `50-cloud-init.conf`; sshd takes the first value). Password/keyboard-
+  interactive login is disabled only if root or a sudo/wheel/admin member
+  has a key in its effective `AuthorizedKeysFile`. If an
+  `AuthorizedKeysCommand` is configured, key access is unknowable, so
+  passwords stay on. Validated with `sshd -t` (removed if invalid);
+  effective value re-checked with `sshd -T`; `reload`, never restart.
+- **Updates:** `onionlab-update.timer` (daily, randomized): tor upgrade, then
+  distro security updates (`unattended-upgrade`, `dnf --security`, `zypper
+  patch --category security`, `apk upgrade`). Arch: not automated (partial
+  upgrades unsupported); `pacman -Syu` is used whenever onionlab installs
+  packages there. The watchdog restarts tor whenever the running version
+  differs from the installed binary, whoever upgraded it.
+- **Time:** enables chrony when no time sync service runs (not in containers).
+- **Relay refusal:** a public `tor` listener or an `ORPort` in any system
+  torrc blocks installation unless `--allow-relay-host`.
 
-## 5. Test evidence (2026-12-14, Fedora 43, tor 0.4.9.16, kernel 6.18)
+### 2.8 Packaging
+- Debian/Ubuntu: deb.torproject.org, used only after checking that the
+  repository serves this codename **and** architecture. The key is accepted
+  only if it contains exactly one primary key with fingerprint
+  `A3C4F0F979CAA22CDBA8F512EE8CBC9E886DDD89`. deb822 sources with
+  `Signed-By`, then `deb.torproject.org-keyring` keeps the key current.
+  Ubuntu derivatives use `UBUNTU_CODENAME`.
+- RHEL family: EPEL first (`epel-release`; RHEL proper via the EPEL URL;
+  Oracle via `oracle-epel-release-elN`).
+- Arch: `pacman -Syu --needed` (never `-Sy` alone).
+- Every package onionlab adds is recorded; `--remove-packages` removes
+  them only if the removal would take nothing else with it (apt simulation /
+  `rpm -e --test` / `pacman -R --print`).
+- Minimum tor 0.4.8 (PoW, vanguards-lite, current HS code). PoW is
+  enabled when `tor --list-modules` reports it. `MemoryDenyWriteExecute` is
+  kept on the tor unit (Fedora's own tor unit does the same); HashX then uses
+  its interpreter instead of the JIT, which is slower but sufficient for
+  verification.
 
-Environment: QubesOS AppVM, systemd, passwordless sudo, two *unrelated*
-user-space tor instances already running (relay + client) — the system tor
-service was disabled and unused before install. All tests used the system
-tor service only; the user's instances were never touched.
+### 2.9 SELinux (Fedora/RHEL/openSUSE)
+The instance's paths are labeled like the distro tor's
+(`tor_var_lib_t`, `tor_var_run_t`, `tor_etc_t`) with `semanage fcontext`, so
+the stock `tor_t` policy applies unchanged. No custom module. `tor_t` may
+`name_connect` any `port_type`, so the loopback app port needs no label.
+(Verified with `sesearch` on Fedora 43.)
 
-1. **Full install** (`sudo ./install.sh -y`): succeeded after the bug fixes
-   below; onion address published; bootstrap waited to 100% via control
-   port; app started; **self-test passed** (installer fetched /healthz
-   through the onion).
-2. **Doctor**: 9 ok / 0 failed / 0 warnings, including control-port cookie
-   auth and HTTP-over-tor checks; `curl` to check.torproject.org through
-   the SocksPort confirmed exit connectivity.
-3. **Endpoint verification over the real network**:
-   - `/healthz` → 200 `ok` via `curl --socks5-hostname`.
-   - `/selftest` → `{"ok": true, "latency_seconds": ~2}` (app fetches its
-     own /healthz through tor; exercises the hand-rolled SOCKS5 client).
-   - `/diag` → valid JSON with `onion_address`, bootstrap 100,
-     `circuit_established=1` (proves app→control-port cookie auth works).
-4. **Watchdog fault injection**: `systemctl stop onionlab` → watchdog run →
-   detected, restarted, recovered → `/healthz` over tor 200. Watchdog
-   exit codes 0 in both healthy and recovered states.
-5. **update.sh**: ran clean; tor upgrade was a no-op (already current); app
-   copy refreshed; services restarted; doctor green afterwards. (Note: its
-   doctor step can race tor's restart and show a transient bootstrap WARN —
-   harmless, see §6 OQ-6.)
-6. **Uninstall/reinstall**: default uninstall removed app, units, user,
-   env, drop-in fragment; tor stayed active with distro config; onion
-   identity preserved at `/var/lib/tor/onionlab`. Reinstall (`-y -q`, quiet
-   mode prints *only* the URL) **re-attached to the same .onion address** —
-   identity persistence verified.
-7. **Earlier isolated-network test** (pre-install): temp torrc on ports
-   29050/29051, everything in /tmp, same three endpoints over the live
-   network. This is where the cookie-before-HSdir ordering bug and the
-   0700 HS dir issue were caught.
+### 2.10 Robustness details worth keeping
+- All admin logic is Python (stdlib, ≥ 3.9); `install.sh` is a POSIX-sh
+  bootstrap that only ensures Python. Commands are run as argv lists, never
+  through a shell. Everything runs `python3 -I -B` (isolated: no env- or
+  cwd-injected modules).
+- Files are written atomically (temp + fsync + rename, `O_NOFOLLOW`);
+  `ensure_dir` refuses symlinks before chown/chmod as root.
+- No `/tmp` fallbacks for root-written files. Logs hold no secrets (no
+  address, no keys) and are removed on uninstall.
+- The watchdog is inert until `install_complete` is set (v0.1 lesson: a
+  timer fired mid-install and restarted a bootstrapping tor). It tolerates
+  "not ready" for 20 minutes and restarts tor at most once per 30 minutes.
+- Program files are replaced by stage-then-rename.
 
-Bugs found and fixed during live testing, in order:
-1. `readonly VERSION` vs os-release collision (§3).
-2. `((x)) && cmd` tail-position set -e abort (§3).
-3. Cookie path inside HS dir — unwritable before HS dir exists (D3).
-4. Missing `/var/lib/tor` on Fedora — tor died on first start (D3).
-5. Readability fallback missed traversal `x` on `/var/lib/tor` itself (D4).
-6. Watchdog firing mid-install and restarting a bootstrapping tor (D5).
-7. Doctor version check parsed all four lines of tor's banner; bootstrap
-   matcher expected `DONE`, tor emits `TAG=done` (both cosmetic).
+### 2.10a Identity import/export (vanity addresses)
+Vanity keys are generated offline (mkp224o); onionlab imports them. The
+import validates tor's 32-byte file headers, the ed25519 scalar clamping,
+**derives** the public key from the expanded secret key (pure-Python RFC 8032
+arithmetic, tested against the RFC vector and against tor-generated keys),
+and requires the public key file, `hostname` and the v3 checksum to agree.
+The live key is backed up to `/var/lib/onionlab/identity-backup-*` (root,
+0700) first; success is reported only after `HS_DESC UPLOADED` for the new
+address. Export writes a 0700 directory and warns that it is the secret key.
 
-## 6. Open questions and issues for the next auditor
+### 2.10b Bridges (stealth from the hosting network)
+`[tor] bridges = none|auto|manual`. Only obfs4 and webtunnel (lyrebird or
+obfs4proxy); snowflake/meek are deliberately excluded (CDN-brokered, designed
+for censored clients). Lines are parsed against a strict grammar (transport,
+literal IP, port, 40-hex fingerprint, `key=value` params; obfs4 requires
+`cert=`, webtunnel an `https://` url) so a line can never inject torrc
+options. Each bridge is tested (TCP for obfs4, TLS certificate validation for
+webtunnel — expired certificates are a real failure mode) and at most 4 are
+used. `auto` reuses saved bridges that still answer, so re-installs do not
+query the bridge service again; the watchdog refetches when tor cannot
+bootstrap for 20 minutes. Bridges become the service's entry guards.
+Stealth caveat: `auto` makes one request to bridges.torproject.org, and the
+Debian Tor repo is on torproject.org too; `manual` + `tor_repo = no` avoids
+both. Fedora/RHEL package no pluggable transports: bridges fail with a clear
+message there (unless the operator installs lyrebird). Moat client written
+independently (legalprivacy's is GPL-3.0; onionlab is MIT).
 
-- **OQ-1 (highest value):** `--client-auth` is implemented and format-
-  validated but never tested end-to-end with an actual authorized client.
-  Test: generate a client keypair (e.g. via `ONION_CLIENT_AUTH_GENERATE` on
-  a control port, or OpenSSL per the Tor community docs), install the
-  `.auth` service-side, configure a client `.auth_private` in
-  `ClientOnionAuthDir`, and confirm (a) authorized client reaches /healthz,
-  (b) an unauthorized client gets descriptor-fetch failure. Also check the
-  installer's restart-then-wait flow under client auth (the address should
-  not change).
-- **OQ-2:** Debian/Ubuntu path is designed but untested here (no such
-  machine available). Particular risk: the Tor Project repo setup (keyring,
-  `VERSION_CODENAME` for the sources.list line — uses `${VERSION_CODENAME
-  :-stable}`, which may be wrong on unknown derivatives), and
-  `SupplementaryGroups=debian-tor` path. Same for Arch/Alpine/OpenRC.
-- **OQ-3:** `--token` is implemented but was not exercised in the live run
-  (no `--token` flag used during the install test). The code path is
-  `hmac.compare_digest` + `EnvironmentFile` (read by PID1, root-only file);
-  verify: 401 without token, 200 with `Authorization: Bearer` and with
-  `?token=`, and that the dashboard works via `/?token=`.
-- **OQ-4:** Duplicate torrc option warnings ("Option 'CookieAuthFile' used
-  more than once...") are expected on Fedora because the distro defaults
-  also set cookie options; last value wins and ours is last (verified: the
-  cookie lands at our path and the distro's is not created). If a future
-  tor version turns these into errors, the drop-in must unset the
-  defaults instead (tor has no "unset" — you'd have to write the cookie
-  options to a file loaded *before* defaults, which is not possible; you'd
-  instead reuse the distro cookie path and grant access to it).
-- **OQ-5:** tor on this Fedora box runs as `toranon` with group `toranon`;
-  `detect_tor_group` finds the group from the cookie file's group. If a
-  distro ever runs tor as root (no User anywhere), TOR_GROUP will be empty
-  and the ACL/copy fallbacks engage — that path was exercised once (before
-  the toranon discovery) and worked down to the copy fallback, but note it
-  logged a WARN because `/etc/onionlab/onion.address` is only a fallback
-  for the *address*; the control-port cookie would still be unreadable and
-  bootstrap diagnostics would degrade to WARN. Consider a `chgrp`-based
-  cookie fix if this ever matters.
-- **OQ-6:** `update.sh` runs doctor immediately after restarting tor; the
-  bootstrap check can WARN transiently. Either sleep/bootstrap-wait before
-  doctor, or accept the noise (current behavior). Similarly the
-  watchdog's bootstrap tolerance means a tor stuck at 50% forever will
-  never be restarted by it — deliberate trade-off (restart loops during
-  bootstrap are worse); the human decides via `doctor.sh`.
-- **OQ-7:** The installer is idempotent in practice (re-run verified) but
-  re-running does not re-detect an existing client-auth/token config; flags
-  are per-run. Decide whether flags should persist in a state file.
-- **OQ-8:** The hand-rolled SOCKS5 client in `hs-app.py` sends
-  `GET /healthz HTTP/1.1` with `Connection: close` and reads to EOF. Fine
-  against our app; against a future app that streams, revisit. Also the
-  SOCKS5 reply-address consumption assumes single-`recv` semantics for
-  fixed-length fields — acceptable on a stream socket in practice, but a
-  hardening pass could loop until the expected byte count.
-- **OQ-9:** Secrets hygiene: the onion *private key* lives at
-  `/var/lib/tor/onionlab/hs_ed25519_secret_key` (0600 daemon-owned) and the
-  address is written into `/var/log/onionlab-install.log` (0600). If the
-  host is multi-admin, treat the log as sensitive. `--purge` destroys the
-  key; there is no backup/export command — consider one if addresses are
-  meant to be long-lived.
-- **OQ-10:** Anonymity caveat worth restating: a selftest/diag request
-  through the SocksPort builds real tor circuits, which is exactly the
-  point, but the *dashboard* polling every 10s generates continuous onion
-  traffic patterns. For a stealth deployment, increase the poll interval or
-  remove the JS auto-refresh.
-- **OQ-11:** `doctor.sh`/`update.sh` assume the repo checkout still exists
-  at the original path. The installer copies the app and watchdog into
-  `/usr/local/lib/onionlab` but doctor lives only in the repo. Consider
-  installing doctor alongside the app for repo-less hosts.
+### 2.11 Post-quantum ("harvest now, decrypt later") inventory
 
-## 7. Current deployment state on this machine (if you inherit it)
+| layer | algorithm | PQ status | onionlab action |
+|---|---|---|---|
+| tor ↔ guard relay (link TLS) | X25519+ML-KEM-768 hybrid, tor ≥ 0.4.8.17 with OpenSSL ≥ 3.5, if the guard supports it | **partly PQ** | `onionlab status` reports whether this build can (Fedora 42+/Debian 13 yes; Debian 12/Ubuntu 24.04 no: OpenSSL 3.0) |
+| circuits (ntor), onion-service intro/rendezvous, descriptor and client-auth encryption | X25519 / Ed25519 | classical | none possible: Tor protocol. Arrives with tor upgrades, which the update timer applies |
+| SSH (administration) | `mlkem768x25519-sha256`, `sntrup761x25519-sha512` hybrids | PQ when both ends support it | drop-in puts supported hybrids first (`KexAlgorithms ^…`), classical kept for old clients; dropped automatically if sshd rejects the line |
+| installer HTTPS (Tor repo) | Python/OpenSSL defaults | PQ hybrid with OpenSSL ≥ 3.5 and a supporting server | none needed |
+| app secrets: scrypt, HMAC-SHA256 CSRF, 256-bit session tokens stored as SHA-256 | symmetric/hash | quantum-resistant at these sizes (Grover: at most quadratic speedup) | — |
 
-- onionlab installed and healthy; address (test instance, rotate freely):
-  `ecdfvryq5jwxjwntzvhojta6n7oaf4vbo5qhnjml37zf5pkjxkb67xid.onion`
-- systemd: `tor.service` (Fedora's, now enabled — was disabled before),
-  `onionlab.service` (enabled), `onionlab-watchdog.timer` (active).
-- tor fragment: `/etc/tor/torrc.d/onionlab.conf`; app: `/usr/local/lib/onionlab/hs-app.py`;
-  env: `/etc/onionlab/onionlab.env`; marker: `/etc/onionlab/installed`;
-  installer log: `/var/log/onionlab-install.log` (0600).
-- Two pre-existing user-space tor processes (relay + client under
-  `~/.legalprivacy/`) are unrelated; ports 41185/19150/19051 — do not
-  collide with them when changing ports (system ports used: 9050/9051/8085).
+Not done on purpose: *requiring* PQ SSH key exchange (would lock out older
+SSH clients). An operator who controls all clients can set `KexAlgorithms`
+to the PQ list only.
+
+## 3. Customization contract
+`wizard.py` (local, stdlib-only) writes `config/onionlab.ini` preserving
+comments, scaffolds `site/my_captcha.py`, `site/my_auth.py`,
+`site/my_site.py`, validates (`check`), and previews locally. The installer
+validates the config as the app user (`onionlab-app --check`) before
+touching the running service. See `site/README.md`.
+
+## 4. v0.1 findings → resolution
+
+| v0.1 finding | resolution |
+|---|---|
+| `/diag` exposed hostname/kernel/RAM/disk/uptime/load | removed with `/selftest` and the dashboard; only the site is served |
+| `--ssh` exposed sshd (same host key as clearnet → IP correlation) | removed. A safe version would need a separate sshd with its own host keys; not provided |
+| client auth fail-open (root-owned files unreadable by tor) | §2.4: correct ownership by construction, pre-start placement, positive load verification |
+| self-connect health checks | §2.3 |
+| app held the control cookie; app could reach clearnet | §2.5: app has neither |
+| no host hardening; relay co-hosting | §2.7 |
+| Tor key fingerprint not verified | §2.8 |
+| OpenRC: app ran as root, env file ignored | OpenRC scripts with `command_user`, `supervise-daemon`, explicit args |
+| `sudo -u` dependency (absent on minimal VPS) | not needed: Python `subprocess(user=…)` |
+| RHEL family without EPEL; Amazon Linux | EPEL handled; Amazon Linux unsupported (no tor package) |
+| Debian `tor.service` wrapper | irrelevant: own unit |
+| `pacman -Sy` partial upgrades | `-Syu` |
+| `readonly LOG_FILE` + `/tmp` fallback | no `/tmp`; Python logging to `/var/log/onionlab` |
+| uninstall left the log (address, token), ACLs | everything removed; no ACLs used |
+| unbounded threads / slowloris / per-request subprocess | §2.5 |
+| `Server` banner | removed, plus `Date` |
+| doctor/update depended on the repo checkout | installed `onionlab` CLI |
+
+## 5. Test evidence (2026-12-15)
+
+**Unit tests:** `python3 -m unittest discover -s tests/unit`: 56 tests
+(HTTP parser and limits incl. slowloris, connection cap and per-circuit rate
+limits on a live socket; PROXY v1; static-file escape attempts; template
+escaping; CSRF; captcha single-use/expiry/bounds/PNG validity; scrypt auth,
+sessions, hashed tokens, hostile hash parameters; full register/login/logout
+flow; torrc content; client-key validation and OpenSSL key generation;
+firewall rendering; /proc/net decoding; settings; distro detection; control
+protocol parsing; bridge-line grammar incl. injection; ed25519 derivation vs
+RFC 8032; wizard ini editing and scaffolds).
+
+**Integration** (`tests/integration/run.sh <target>`): a fresh systemd (or
+OpenRC) container per target, real install from the repo, real Tor network.
+Each run checks: quiet install prints the URL; `onionlab status` clean;
+hs dir ownership/mode; app not public; nft table loaded; SSH password login
+disabled (root has a key); no `Server` header; distro default tor off;
+watchdog unit runs under its sandbox; **hello world fetched through a separate
+tor client**; client auth: **unauthorized client refused, authorized client
+served**; watchdog heals a killed app, a stopped tor and a flushed firewall;
+re-run idempotent with the same address; identity export, import of a fresh
+tor-format key (published and reachable), restore of the original, corrupt key
+rejected; uninstall leaves no users/units/firewall/drop-in/logs; reinstall
+keeps the address; purge with `--remove-packages` removes tor.
+
+| target | result |
+|---|---|
+| Debian 13 (Tor Project repo, tor 0.4.9.18) | all steps pass |
+| Debian 13 + `--bridges auto` (obfs4 via lyrebird) | installs, bootstraps through bridges, status clean, reachable |
+| Fedora 43 (container) | all steps pass |
+| Ubuntu 24.04 (ssh.socket activation) | all steps pass |
+| Alpine 3.22 (OpenRC, busybox init) | all OpenRC steps pass (reduced suite: `e2e-openrc.sh`) |
+| Rocky 9 (EPEL), Arch | see §6 OQ-3 |
+
+Bugs found by these runs and fixed (each would have hit real users):
+container sandbox namespace failures (now probed, §2.10); `socket.makefile`
+unusable after a timeout (control client rewritten on raw socket + select);
+`/run/sshd` missing and PID-1-owned listener on socket-activated sshd
+(Ubuntu 24.04) — SSH ports were undetected and sshd validation failed; port
+probe tripped by TIME_WAIT; re-owned data after uninstall; package provenance
+lost across uninstall/reinstall; tor rejects `-f /dev/null`.
+
+**Containers vs. a real VPS:** in rootless containers systemd cannot apply
+ProtectHostname/ProtectKernelTunables/ProtectControlGroups to a non-root
+service, and cgroup-BPF IP filtering is not enforced; onionlab detects both
+and reports them in `status` (a VM gets the full sandbox).
+
+## 6. Open questions for the next reviewer
+
+- **OQ-1 (highest value): Fedora on a real VM with SELinux enforcing.** All
+  Fedora evidence above is from containers (no SELinux inside). Policy
+  analysis (`sesearch`, Fedora 43) says the fcontext approach works:
+  `tor_t` may connect to any `port_type`, manage `sock_file` in
+  `tor_var_lib_t`/`tor_var_run_t`, execute `bin_t` (lyrebird). The
+  development machine has SELinux enforcing but still carries the v0.1 install
+  and an unrelated user-space relay (the installer correctly refuses there
+  without `--allow-relay-host`); the v0.1 removal needs the owner's go-ahead.
+- **OQ-2:** the built-in captcha is OCR-breakable by design; replace it for
+  production (the interface is documented in `site/README.md`).
+- **OQ-3:** Rocky 9 (EPEL) and Arch runs: see the final batch results in the
+  commit message / handoff; openSUSE is untested (SELinux-by-default
+  Tumbleweed is the interesting case).
+- **OQ-4:** bridges on Fedora/RHEL: no packaged pluggable transport.
+- **OQ-5:** Tor's circuit/onion-service handshakes are not post-quantum
+  (upstream); revisit when tor ships a PQ ntor/HS proposal.
+- **OQ-6:** the app server is one-request-per-connection by design. A larger
+  site should run its WSGI app under a production server that understands
+  PROXY protocol v1, or set `[app] proxy_protocol = no` (losing per-circuit
+  rate limits).
+- **OQ-7:** Arch is not auto-updated (partial upgrades unsupported). An
+  operator must run `pacman -Syu`; the watchdog then restarts tor.
+- **OQ-8:** full vanguards (not just vanguards-lite) is not available in
+  C-tor; it is the next meaningful guard-discovery defense when it ships.

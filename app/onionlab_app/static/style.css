@@ -1,0 +1,17 @@
+:root { color-scheme: light dark; --fg: #1d1d1f; --bg: #fafafa; --muted: #666; --accent: #7d4698; --err: #b00020; --line: #ccc; }
+@media (prefers-color-scheme: dark) { :root { --fg: #e6e6e6; --bg: #141414; --muted: #9a9a9a; --accent: #b98ad1; --err: #ff6b6b; --line: #444; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.55 system-ui, sans-serif; }
+header { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: .75rem 1.25rem; border-bottom: 1px solid var(--line); }
+header a, header button { color: var(--accent); text-decoration: none; margin-left: 1rem; }
+.brand { margin-left: 0; font-weight: 600; }
+main { max-width: 32rem; margin: 2.5rem auto; padding: 0 1.25rem; }
+h1 { font-weight: 600; }
+label { display: block; margin-top: 1rem; font-size: .9rem; }
+input { width: 100%; padding: .55rem .6rem; margin-top: .25rem; font: inherit; color: inherit; background: transparent; border: 1px solid var(--line); border-radius: 4px; }
+button { margin-top: 1.25rem; padding: .55rem 1.1rem; font: inherit; color: #fff; background: var(--accent); border: 0; border-radius: 4px; cursor: pointer; }
+form.inline { display: inline; }
+form.inline button { margin: 0 0 0 1rem; padding: 0; background: none; color: var(--accent); }
+.captcha img { display: block; margin-top: 1rem; border: 1px solid var(--line); border-radius: 4px; max-width: 100%; height: auto; }
+.error { color: var(--err); }
+.muted { color: var(--muted); font-size: .9rem; }

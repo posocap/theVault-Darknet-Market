@@ -1,0 +1,575 @@
+"""The installer (``install.sh`` -> ``onionlab install``). Idempotent: re-running
+it upgrades onionlab and applies configuration changes."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+import time
+import urllib.request
+
+from . import __version__, bridges, host, identity, tor
+from .common import (APP_DATA_DIR, APP_USER, CLI_PATH, CONFIG_PATH, ETC_DIR, LIB_DIR, LOG_DIR,
+                     PACKAGE_DIR, STATE_DIR, TOR_USER, TORRC_PATH, UNIT_APP, UNIT_FIREWALL,
+                     UNIT_TOR, TIMER_UPDATE, TIMER_WATCHDOG, OPENRC_PERIODIC, Distro, Fatal,
+                     Output, Services, chown_tree, ensure_dir, in_container, info, load_state, ok, run, save_state, warn,
+                     which, write_file, user_exists)
+from .packages import Packages
+from .settings import Settings
+from .torctl import ControlError, TorControl
+
+UNITS_SRC = os.path.join(PACKAGE_DIR, "units")
+SYSTEMD_DIR = "/etc/systemd/system"
+
+
+# ======================================================================= helpers
+
+def _create_system_user(name: str) -> bool:
+    if user_exists(name):
+        return False
+    nologin = which("nologin") or "/sbin/nologin"
+    if which("useradd"):
+        run(["useradd", "--system", "--user-group", "--no-create-home",
+             "--home-dir", "/nonexistent", "--shell", nologin, name])
+    elif which("adduser"):  # busybox (Alpine)
+        run(["addgroup", "-S", name])
+        run(["adduser", "-S", "-D", "-H", "-h", "/nonexistent", "-s", nologin, "-G", name, name])
+    else:
+        raise Fatal("cannot create system users: neither useradd nor adduser found")
+    return True
+
+
+def _copy_tree(src: str, dst: str) -> None:
+    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".*"),
+                    symlinks=False)
+
+
+def _install_files(repo: str, settings: Settings) -> None:
+    """Replace the installed program files atomically (stage, then swap)."""
+    staging = LIB_DIR + ".new"
+    if os.path.exists(staging):
+        shutil.rmtree(staging)
+    os.makedirs(staging)
+    _copy_tree(os.path.join(repo, "app", "onionlab_app"), os.path.join(staging, "onionlab_app"))
+    shutil.copy2(os.path.join(repo, "app", "onionlab-app"), os.path.join(staging, "onionlab-app"))
+    _copy_tree(PACKAGE_DIR, os.path.join(staging, "onionlab_admin"))
+    site = os.path.join(repo, "site")
+    if os.path.isdir(site):
+        _copy_tree(site, os.path.join(staging, "site"))
+    else:
+        os.makedirs(os.path.join(staging, "site"))
+    for doc in ("README.md", "LICENSE"):
+        if os.path.isfile(os.path.join(repo, doc)):
+            shutil.copy2(os.path.join(repo, doc), os.path.join(staging, doc))
+    for root, dirs, files in os.walk(staging):
+        os.chown(root, 0, 0)
+        os.chmod(root, 0o755)
+        for name in files:
+            path = os.path.join(root, name)
+            os.chown(path, 0, 0)
+            os.chmod(path, 0o755 if name == "onionlab-app" else 0o644)
+    old = LIB_DIR + ".old"
+    if os.path.exists(old):
+        shutil.rmtree(old)
+    if os.path.exists(LIB_DIR):
+        os.rename(LIB_DIR, old)
+    os.rename(staging, LIB_DIR)
+    if os.path.exists(old):
+        shutil.rmtree(old)
+
+    launcher = (
+        "#!%s -I\n"
+        "# onionlab administration CLI (installed by onionlab %s)\n"
+        "import sys\n"
+        "sys.dont_write_bytecode = True\n"
+        "sys.path.insert(0, %r)\n"
+        "from onionlab_admin.cli import main\n"
+        "sys.exit(main())\n" % (sys.executable, __version__, LIB_DIR))
+    write_file(CLI_PATH, launcher, 0o755)
+    ensure_dir(ETC_DIR, 0o755)
+    write_file(CONFIG_PATH, settings.dump(), 0o644)
+
+
+def _render(name: str, values: dict) -> str:
+    with open(os.path.join(UNITS_SRC, name), encoding="utf-8") as fh:
+        text = fh.read()
+    for key, value in values.items():
+        text = text.replace("@%s@" % key, value)
+    if "@" in "".join(line for line in text.splitlines() if line.strip().startswith("Exec")):
+        raise Fatal("internal error: unrendered placeholder in %s" % name)
+    return text
+
+
+def _install_units(services: Services, tor_bin: str, auto_updates: bool) -> bool:
+    """Write service definitions; return True if any changed."""
+    nft = host.nft_binary() or "/usr/sbin/nft"
+    notify = tor.has_systemd_notify(tor_bin)
+    values = {
+        "TOR": tor_bin, "PYTHON": sys.executable, "NFT": nft,
+        "TOR_SERVICE_TYPE": "notify" if notify else "simple",
+        "TOR_NOTIFY_LINES": "NotifyAccess=main\nWatchdogSec=1min" if notify else "",
+    }
+    changed = False
+    if services.kind == "systemd":
+        for name in sorted(os.listdir(UNITS_SRC)):
+            if name.endswith((".service", ".timer")):
+                changed |= write_file(os.path.join(SYSTEMD_DIR, name), _render(name, values), 0o644)
+        services.daemon_reload()
+    else:
+        for name in ("onionlab-tor", "onionlab-app", "onionlab-firewall"):
+            changed |= write_file("/etc/init.d/" + name, _render(name + ".openrc", values), 0o755)
+        for path, args in OPENRC_PERIODIC.items():
+            if path.endswith("update") and not auto_updates:
+                if os.path.exists(path):
+                    os.unlink(path)
+                continue
+            write_file(path, "#!/bin/sh\nexec %s -I -B %s %s\n" % (sys.executable, CLI_PATH, args),
+                       0o755)
+    return changed
+
+
+# Namespace-based sandbox options our units use: name -> (on, off). Ordered
+# from least to most valuable: if a container cannot apply the full set,
+# the least valuable are given up first. Unprivileged containers (rootless
+# podman, many LXC/OpenVZ "VPS" plans) cannot provide some of them to a
+# non-root service, sometimes only in combination.
+SANDBOX_OPTIONS = (
+    ("ProtectHostname", "yes", "no"), ("ProtectClock", "yes", "no"),
+    ("ProtectKernelLogs", "yes", "no"), ("ProtectKernelTunables", "yes", "no"),
+    ("ProtectControlGroups", "yes", "no"), ("ProtectKernelModules", "yes", "no"),
+    ("ProtectProc", "invisible", "default"), ("RestrictNamespaces", "yes", "no"),
+    ("PrivateDevices", "yes", "no"), ("PrivateTmp", "yes", "no"),
+    ("ProtectHome", "yes", "no"), ("ProtectSystem", "strict", "no"),
+)
+COMPAT_DROPIN = "50-onionlab-container-compat.conf"
+
+
+def _sandbox_works(options) -> bool:
+    cmd = ["systemd-run", "--wait", "--quiet", "--collect", "-p", "User=" + TOR_USER]
+    for name, on, _off in options:
+        cmd += ["-p", "%s=%s" % (name, on)]
+    return run(cmd + ["/bin/true"], check=False, timeout=60).returncode == 0
+
+
+def _container_sandbox_compat(services: Services, state: dict) -> None:
+    """In a container, find (by probing, not guessing) the largest set of
+    sandbox options systemd can apply, and disable only the rest. Outside
+    containers every option stays on."""
+    if services.kind != "systemd":
+        return
+    usable = list(SANDBOX_OPTIONS)
+    if in_container():
+        usable = [opt for opt in usable if _sandbox_works([opt])]
+        while usable and not _sandbox_works(usable):
+            for opt in usable:  # least valuable first
+                if _sandbox_works([o for o in usable if o is not opt]):
+                    usable.remove(opt)
+                    break
+            else:
+                usable.pop(0)
+    unsupported = [opt for opt in SANDBOX_OPTIONS if opt not in usable]
+    for unit in (UNIT_TOR, UNIT_APP):
+        path = os.path.join(SYSTEMD_DIR, unit + ".d", COMPAT_DROPIN)
+        if unsupported:
+            body = ["# Written by onionlab: this container cannot apply these sandbox options",
+                    "[Service]"] + ["%s=%s" % (name, off) for name, _on, off in unsupported]
+            write_file(path, "\n".join(body) + "\n", 0o644)
+        elif os.path.exists(path):
+            os.unlink(path)
+    state["sandbox_relaxed"] = [name for name, _on, _off in unsupported]
+    if unsupported:
+        warn("container environment: these systemd sandbox options are unavailable here and "
+             "were disabled for onionlab's services: %s" % ", ".join(state["sandbox_relaxed"]))
+    services.daemon_reload()
+
+
+def resolve_bridges(settings: Settings, pk, state: dict, refresh: bool = False) -> list:
+    """Bridge lines for the configured mode. In 'auto' mode, previously
+    fetched bridges that still answer are reused (no new request to the
+    bridge service) unless ``refresh`` is set."""
+    mode = settings.bridges_mode
+    if mode == "none":
+        state.pop("bridges", None)
+        return []
+    if not bridges.pt_binary()[0] and pk is not None:
+        pk.try_install(["lyrebird"])
+    if mode == "auto" and not refresh:
+        saved = [l for l in state.get("bridges", []) if bridges.parse_line(l)]
+        alive = [l for l in saved if bridges.works(bridges.parse_line(l))]
+        if alive:
+            return alive
+    lines = bridges.select(mode, settings.bridge_lines)
+    state["bridges"] = lines
+    return lines
+
+
+def write_torrc(settings: Settings, services: Services, state: dict, tor_bin: str,
+                bridge_lines: list) -> bool:
+    """Render, write and verify the instance's torrc; True if it changed."""
+    pow_mode = settings.pow_mode
+    if pow_mode == "yes" and not tor.has_pow(tor_bin):
+        raise Fatal("[tor] pow = yes but this tor build lacks the PoW module")
+    pow_enabled = pow_mode == "yes" or (pow_mode == "auto" and tor.has_pow(tor_bin))
+    torrc = tor.render_torrc(settings.app_port, settings.proxy_protocol, pow_enabled,
+                             settings.max_streams,
+                             "stdout" if services.kind == "systemd" else "syslog",
+                             bridges.torrc_lines(bridge_lines))
+    changed = write_file(TORRC_PATH, torrc, 0o640, "root", TOR_USER)
+    tor.verify_torrc(tor_bin, TORRC_PATH)
+    return changed
+
+
+def _wait_control(deadline: float) -> TorControl:
+    last = None
+    while time.monotonic() < deadline:
+        try:
+            return TorControl().__enter__()
+        except ControlError as exc:
+            last = exc
+            time.sleep(1)
+    raise Fatal("tor control socket did not come up: %s" % last)
+
+
+def _report_bootstrap(ctl: TorControl) -> None:
+    progress, summary = ctl.bootstrap_progress()
+    if progress < 100:
+        info("tor bootstrap %d%%: %s" % (progress, summary))
+    else:
+        info("tor bootstrapped; publishing the onion service descriptor…")
+
+
+def local_http_check(port: int, timeout: float = 5.0) -> bool:
+    try:
+        req = urllib.request.Request("http://127.0.0.1:%d/" % port, method="GET")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=timeout) as resp:
+            return resp.status == 200
+    except OSError:
+        return False
+
+
+# ======================================================================= preflight
+
+def preflight(settings: Settings, services: Services, state: dict) -> set:
+    if services.kind not in ("systemd", "openrc"):
+        raise Fatal("unsupported init system (need systemd or OpenRC)")
+    if os.path.exists("/etc/tor/onionlab.torrc") or os.path.exists("/etc/tor/torrc.d/onionlab.conf"):
+        raise Fatal("an onionlab 0.1 installation is present (it modified the system tor).\n"
+                    "  Remove it first, then re-run this installer:\n"
+                    "    git show fb5d578:uninstall.sh > /tmp/uninstall-0.1.sh\n"
+                    "    sudo bash /tmp/uninstall-0.1.sh --purge")
+
+    signals = host.relay_signals()
+    if signals and not settings.host("allow_relay_host"):
+        raise Fatal("this host appears to run a public Tor relay:\n    - " + "\n    - ".join(signals)
+                    + "\n  Hosting an onion service on a relay's IP address is a known "
+                    "deanonymization risk\n  (relay uptime and traffic are public and can be "
+                    "correlated with the service).\n  Use a separate machine, or override with "
+                    "--allow-relay-host if you accept the risk.")
+    if signals:
+        warn("relay detected but --allow-relay-host given: proceeding")
+
+    owner = host.unused_port_check(settings.app_port)
+    if owner and not (services.is_active(UNIT_APP) or services.is_active("onionlab-app")):
+        raise Fatal("app port %d is already in use (by %s); choose another with --port"
+                    % (settings.app_port, owner))
+
+    ssh = host.ssh_ports() if settings.host("firewall") else set()
+    if settings.host("firewall"):
+        allowed = {p for p, proto in settings.allow_ports if proto == "tcp"}
+        exposed = [s for s in host.public_listeners()
+                   if s["port"] not in ssh and s["port"] not in allowed]
+        if exposed:
+            listing = "\n    - ".join("port %d (%s)" % (s["port"], s["comm"]) for s in exposed)
+            raise Fatal("these services listen on public addresses:\n    - " + listing +
+                        "\n  The firewall would block them. Public services on the same machine "
+                        "also weaken\n  the onion service's anonymity (they share its IP address). "
+                        "Either stop them, keep them\n  reachable knowingly with --allow-port "
+                        "PORT, or skip the firewall with --no-firewall.")
+        if not ssh:
+            warn("no SSH server detected; the firewall will allow no inbound connections at all")
+    return ssh
+
+
+# ======================================================================= main flow
+
+def summary_lines(settings: Settings, services: Services) -> list:
+    lines = [
+        "install a dedicated tor instance (own user, data and control socket) and the web app",
+        "app listens on 127.0.0.1:%d only; reachable solely through the onion service"
+        % settings.app_port,
+    ]
+    if settings.host("firewall"):
+        lines.append("firewall: block all inbound traffic except SSH%s"
+                     % (" and " + ", ".join(settings.allow_ports_raw) if settings.allow_ports_raw else ""))
+    if settings.host("ssh_hardening"):
+        lines.append("SSH: disable password logins IF an admin account has an authorized key")
+    if settings.host("auto_updates"):
+        lines.append("daily automatic tor + security updates")
+    if settings.host("time_sync"):
+        lines.append("ensure the clock is synchronised (tor needs it)")
+    if settings.bridges_mode != "none":
+        lines.append("connect to Tor through %s bridges (hides Tor use from the hosting network)"
+                     % settings.bridges_mode)
+    return lines
+
+
+def confirm(lines: list, assume_yes: bool) -> None:
+    if assume_yes or not sys.stdin.isatty():
+        return
+    print("onionlab %s will:" % __version__)
+    for line in lines:
+        print("  - " + line)
+    reply = input("Proceed? [y/N] ").strip().lower()
+    if not reply.startswith("y"):
+        raise Fatal("aborted")
+
+
+def install(args) -> int:
+    if os.geteuid() != 0:
+        raise Fatal("the installer must run as root (sudo ./install.sh)")
+    Output.quiet = args.quiet
+    os.umask(0o022)
+    services = Services()
+    distro = Distro()
+    repo = os.path.abspath(args.repo)
+    config_path = args.config or os.path.join(repo, "config", "onionlab.ini")
+    settings = Settings.load(config_path if os.path.exists(config_path) or args.config else None)
+    _apply_cli_overrides(settings, args)
+    settings.validate()
+
+    ensure_dir(LOG_DIR, 0o700)
+    ensure_dir(STATE_DIR, 0o700)
+    state = load_state()   # may hold provenance kept by a previous uninstall
+    state.setdefault("first_installed", time.strftime("%Y-%m-%d"))
+    state["install_complete"] = False  # watchdog stays passive until we finish
+    save_state(state)
+
+    info("onionlab %s on %s (%s, %s)" % (__version__, distro.pretty, distro.family or "?",
+                                         services.kind))
+    new_identity = identity.read_identity(os.path.abspath(args.identity)) if args.identity else None
+    ssh = preflight(settings, services, state)
+    confirm(summary_lines(settings, services), args.yes)
+
+    # ---- packages
+    pk = Packages(distro, state)
+    if distro.is_el:
+        pk.ensure_epel()
+    tor_preinstalled = pk.installed("tor")
+    if distro.family == "deb" and settings.host("tor_repo"):
+        if pk.setup_tor_repo() and tor_preinstalled:
+            pk.upgrade(["tor"])
+    wanted = ["tor", "openssl", "ca"]
+    if settings.host("firewall"):
+        wanted.append("nftables")
+    if distro.family == "deb" and settings.host("auto_updates"):
+        wanted.append("unattended")
+    pk.install(wanted)
+    save_state(state)
+    if not tor_preinstalled:
+        _disable_distro_tor(services, state)
+
+    tor_bin = tor.tor_binary()
+    version = tor.tor_version(tor_bin)
+    if version[:3] < tor.MIN_TOR:
+        raise Fatal("tor %s is too old (need >= %s). On Debian/Ubuntu keep [host] tor_repo = yes; "
+                    "elsewhere update the system." % (tor.version_string(version),
+                                                     tor.version_string(tor.MIN_TOR)))
+    ok("tor %s" % tor.version_string(version))
+
+    if settings.host("time_sync"):
+        host.ensure_time_sync(services, pk, state)
+
+    # ---- users and files
+    for name in (TOR_USER, APP_USER):
+        if _create_system_user(name):
+            state.setdefault("users_created", []).append(name)
+    save_state(state)
+    _install_files(repo, settings)
+    ensure_dir(APP_DATA_DIR, 0o700, APP_USER)
+    chown_tree(APP_DATA_DIR, APP_USER)   # data kept by a previous uninstall is root-owned
+    check = run([sys.executable, "-I", "-B", os.path.join(LIB_DIR, "onionlab-app"),
+                 "--config", CONFIG_PATH, "--site-dir", os.path.join(LIB_DIR, "site"),
+                 "--state-dir", APP_DATA_DIR, "--check"], check=False, as_user=APP_USER)
+    if check.returncode != 0:
+        raise Fatal("the web app failed its configuration check:\n    "
+                    + "\n    ".join((check.stderr or check.stdout).strip().splitlines()[-8:]))
+    ok("program files installed to %s; app configuration valid" % LIB_DIR)
+
+    # ---- tor instance
+    host.selinux_setup(pk, state)
+    tor.prepare_dirs()
+    identity_changed = False
+    if new_identity and new_identity["address"] != tor.onion_address():
+        services.stop(UNIT_TOR if services.kind == "systemd" else "onionlab-tor")
+        backup = identity.backup_current()
+        identity.install_identity(new_identity)
+        identity_changed = True
+        ok("onion identity set to %s%s" % (new_identity["address"],
+                                           " (previous key backed up to %s)" % backup if backup else ""))
+    generated = _apply_client_auth_args(args)
+    bridge_lines = resolve_bridges(settings, pk, state)
+    torrc_changed = write_torrc(settings, services, state, tor_bin, bridge_lines)
+    tor.verify_clients_loadable(tor_bin)   # fail closed, before anything is published
+    units_changed = _install_units(services, tor_bin, settings.host("auto_updates"))
+    _container_sandbox_compat(services, state)
+    save_state(state)
+
+    # ---- firewall before anything listens on the tor side
+    if settings.host("firewall"):
+        host.apply_firewall(services, ssh, settings.allow_ports, state)
+        if state.get("firewall") == "applied":
+            services.enable(UNIT_FIREWALL if services.kind == "systemd" else "onionlab-firewall")
+    else:
+        _disable_firewall(services, state)
+    save_state(state)
+
+    # ---- start tor and wait until the descriptor is actually published
+    tor_unit = UNIT_TOR if services.kind == "systemd" else "onionlab-tor"
+    services.enable(tor_unit)
+    restart = torrc_changed or units_changed or generated is not None or bool(args.client_auth) \
+        or identity_changed or not services.is_active(tor_unit)
+    if restart:
+        info("starting tor (first start downloads the network consensus; usually < 2 minutes)")
+        services.restart(tor_unit)
+    deadline = time.monotonic() + 600
+    with _wait_control(time.monotonic() + 60) as ctl:
+        address = _wait_address(deadline)
+        if restart:
+            if not ctl.wait_for_upload(address, deadline, _report_bootstrap):
+                raise Fatal("tor did not publish the onion service within 10 minutes "
+                            "(check: journalctl -u onionlab-tor)")
+        elif not ctl.has_descriptor(address):
+            raise Fatal("tor is running but has no onion service descriptor")
+    ok("onion service published: %s" % address)
+
+    # ---- app
+    app_unit = UNIT_APP if services.kind == "systemd" else "onionlab-app"
+    services.enable(app_unit)
+    services.restart(app_unit)
+    for _ in range(30):
+        if local_http_check(settings.app_port):
+            break
+        time.sleep(1)
+    else:
+        journal = services.journal(app_unit, 15)
+        raise Fatal("the web app did not answer on 127.0.0.1:%d\n%s" % (settings.app_port, journal))
+    ok("web app answering on 127.0.0.1:%d" % settings.app_port)
+
+    # ---- periodic jobs, SSH
+    if services.kind == "systemd":
+        services.enable(TIMER_WATCHDOG, now=True)
+        if settings.host("auto_updates"):
+            services.enable(TIMER_UPDATE, now=True)
+        else:
+            services.disable(TIMER_UPDATE)
+    else:
+        _ensure_openrc_cron(services)
+    if settings.host("ssh_hardening"):
+        host.harden_sshd(services, state)
+    else:
+        host.unharden_sshd(services)
+        state.pop("sshd_dropin", None)
+
+    state.update({"install_complete": True, "version": __version__,
+                  "init": services.kind, "family": distro.family})
+    save_state(state)
+    _print_summary(address, generated, args.quiet)
+    return 0
+
+
+def _apply_cli_overrides(settings: Settings, args) -> None:
+    if args.port is not None:
+        settings.set("app", "port", str(args.port))
+    if args.allow_port:
+        merged = settings.allow_ports_raw + list(args.allow_port)
+        settings.set("host", "allow_ports", " ".join(dict.fromkeys(merged)))
+    for flag, key in (("no_firewall", "firewall"), ("no_ssh_hardening", "ssh_hardening"),
+                      ("no_auto_updates", "auto_updates"), ("no_tor_repo", "tor_repo"),
+                      ("no_time_sync", "time_sync")):
+        if getattr(args, flag):
+            settings.set("host", key, "no")
+    if args.allow_relay_host:
+        settings.set("host", "allow_relay_host", "yes")
+    if args.bridges:
+        settings.set("tor", "bridges", args.bridges)
+
+
+def _apply_client_auth_args(args):
+    """Handle --client-auth KEY|generate. Returns generated (name, private) or None."""
+    generated = None
+    for value in args.client_auth or []:
+        existing = tor.list_clients()
+        name = "client%d" % (len(existing) + 1)
+        while name in existing:
+            name += "x"
+        if value == "generate":
+            public, private = tor.generate_client_keypair()
+            tor.write_client(name, public)
+            generated = (name, private)
+        else:
+            key = tor.normalize_client_key(value)
+            if key in existing.values():
+                continue
+            tor.write_client(name, key)
+        ok("client authorization: added %s" % name)
+    return generated
+
+
+def _wait_address(deadline: float) -> str:
+    while time.monotonic() < deadline:
+        address = tor.onion_address()
+        if address:
+            return address
+        time.sleep(1)
+    raise Fatal("tor did not create the onion service identity")
+
+
+def _disable_distro_tor(services: Services, state: dict) -> None:
+    """Installing the tor package on Debian/Ubuntu auto-starts a client tor we
+    do not need. If the package was installed just now, switch it off."""
+    if services.kind != "systemd":
+        return
+    for unit in ("tor.service", "tor@default.service"):
+        if services.exists(unit) and (services.is_enabled(unit) or services.is_active(unit)):
+            services.disable(unit, now=True)
+            state.setdefault("disabled_units", []).append(unit)
+            info("disabled the distribution's default tor service (%s); onionlab uses its own" % unit)
+
+
+def _disable_firewall(services: Services, state: dict) -> None:
+    if state.get("firewall") == "applied":
+        services.disable(UNIT_FIREWALL if services.kind == "systemd" else "onionlab-firewall")
+        host.remove_firewall()
+        state["firewall"] = "disabled"
+
+
+def _ensure_openrc_cron(services: Services) -> None:
+    if not services.is_enabled("crond"):
+        services.enable("crond", now=True)
+
+
+def _print_summary(address: str, generated, quiet: bool) -> None:
+    if quiet:
+        print("http://%s" % address)
+        if generated:
+            print("%s:descriptor:x25519:%s" % (address[:-6], generated[1]))
+        return
+    print()
+    print("onionlab %s is running." % __version__)
+    print()
+    print("  Onion address : http://%s" % address)
+    print("  Status        : sudo onionlab status")
+    print("  Client auth   : sudo onionlab client-auth --help")
+    print("  Uninstall     : sudo onionlab uninstall")
+    if generated:
+        name, private = generated
+        print()
+        print("  Client authorization is ON. Give the authorized person this private key")
+        print("  (shown once; it is NOT stored on this server):")
+        print()
+        print("    Tor Browser key : %s" % private)
+        print("    tor daemon file : <ClientOnionAuthDir>/%s.auth_private containing" % name)
+        print("                      %s:descriptor:x25519:%s" % (address[:-6], private))
+    print()

@@ -1,0 +1,9 @@
+# Debian/Ubuntu-like "fresh VPS": systemd, sshd, no Python (tests the bootstrap).
+ARG BASE=docker.io/library/debian:trixie-slim
+FROM ${BASE}
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      systemd systemd-sysv dbus ca-certificates curl openssh-server procps iproute2 \
+ && apt-get clean && rm -rf /var/lib/apt/lists/* \
+ && (getent group sudo || groupadd sudo)
+STOPSIGNAL SIGRTMIN+3
+CMD ["/sbin/init"]

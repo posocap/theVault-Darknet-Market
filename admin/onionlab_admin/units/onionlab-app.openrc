@@ -1,0 +1,21 @@
+#!/sbin/openrc-run
+# onionlab: web application, loopback only (OpenRC)
+
+name="onionlab-app"
+description="onionlab web application"
+command="@PYTHON@"
+command_args="-I -B /usr/local/lib/onionlab/onionlab-app --config /etc/onionlab/onionlab.ini --site-dir /usr/local/lib/onionlab/site --state-dir /var/lib/onionlab-app"
+command_user="onionlab-app:onionlab-app"
+supervisor="supervise-daemon"
+respawn_delay=3
+respawn_max=0
+umask=077
+
+depend() {
+  need net
+  after onionlab-tor
+}
+
+start_pre() {
+  checkpath -d -m 0700 -o onionlab-app:onionlab-app /var/lib/onionlab-app
+}

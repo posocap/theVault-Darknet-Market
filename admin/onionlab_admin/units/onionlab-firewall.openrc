@@ -1,0 +1,21 @@
+#!/sbin/openrc-run
+# onionlab: inbound default-deny firewall (nftables table inet onionlab)
+
+description="onionlab firewall"
+
+depend() {
+  before net
+  after nftables iptables
+}
+
+start() {
+  ebegin "Loading onionlab firewall"
+  @NFT@ -f /etc/onionlab/firewall.nft
+  eend $?
+}
+
+stop() {
+  ebegin "Removing onionlab firewall"
+  @NFT@ delete table inet onionlab 2>/dev/null
+  eend 0
+}

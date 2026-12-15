@@ -1,0 +1,14 @@
+<h1>Create account</h1>
+$error
+<form method="post" action="/register" autocomplete="off">
+<input type="hidden" name="csrf_token" value="$csrf_token">
+<label for="username">Username</label>
+<input id="username" name="username" value="$username" required minlength="3" maxlength="32" pattern="[a-z0-9_]{3,32}" autocapitalize="none" spellcheck="false">
+<label for="password">Password (at least 10 characters)</label>
+<input id="password" name="password" type="password" required minlength="10" maxlength="256" autocomplete="new-password">
+<label for="password_confirm">Repeat password</label>
+<input id="password_confirm" name="password_confirm" type="password" required minlength="10" maxlength="256" autocomplete="new-password">
+$captcha
+<button type="submit">Create account</button>
+</form>
+<p class="muted">No e-mail address is collected. If you lose your password, the account cannot be recovered.</p>

@@ -1,0 +1,6 @@
+ARG BASE=registry.fedoraproject.org/fedora:43
+FROM ${BASE}
+RUN dnf install -y -q systemd curl openssh-server procps-ng passwd iproute && dnf clean all \
+ && systemctl enable sshd
+STOPSIGNAL SIGRTMIN+3
+CMD ["/sbin/init"]

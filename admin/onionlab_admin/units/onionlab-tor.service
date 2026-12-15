@@ -1,0 +1,54 @@
+[Unit]
+Description=onionlab: dedicated Tor instance hosting the onion service
+Documentation=file:///usr/local/lib/onionlab/README.md
+After=network-online.target nss-lookup.target time-sync.target
+Wants=network-online.target
+
+[Service]
+Type=@TOR_SERVICE_TYPE@
+@TOR_NOTIFY_LINES@
+User=onionlab-tor
+Group=onionlab-tor
+ExecStartPre=@TOR@ --defaults-torrc /dev/null -f /etc/onionlab/torrc --verify-config --hush
+ExecStart=@TOR@ --defaults-torrc /dev/null -f /etc/onionlab/torrc --RunAsDaemon 0
+ExecReload=/bin/kill -HUP $MAINPID
+KillSignal=SIGINT
+TimeoutStartSec=120
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=16384
+StateDirectory=onionlab-tor
+StateDirectoryMode=0700
+RuntimeDirectory=onionlab-tor
+RuntimeDirectoryMode=0700
+UMask=0077
+
+# Sandbox: tor needs outbound network and its own state; nothing else.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

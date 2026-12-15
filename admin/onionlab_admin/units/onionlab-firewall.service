@@ -1,0 +1,18 @@
+[Unit]
+Description=onionlab: inbound default-deny firewall (nftables table inet onionlab)
+Documentation=file:///usr/local/lib/onionlab/README.md
+DefaultDependencies=no
+# Load after any ruleset manager that might flush the whole ruleset at start.
+After=local-fs.target nftables.service firewalld.service ufw.service iptables.service
+Before=network-pre.target shutdown.target
+Wants=network-pre.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=@NFT@ -f /etc/onionlab/firewall.nft
+ExecStop=-@NFT@ delete table inet onionlab
+
+[Install]
+WantedBy=multi-user.target

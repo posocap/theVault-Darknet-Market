@@ -1,0 +1,53 @@
+[Unit]
+Description=onionlab: web application (loopback only, behind the onion service)
+Documentation=file:///usr/local/lib/onionlab/README.md
+After=network.target onionlab-tor.service
+
+[Service]
+Type=simple
+User=onionlab-app
+Group=onionlab-app
+ExecStart=@PYTHON@ -I -B /usr/local/lib/onionlab/onionlab-app --config /etc/onionlab/onionlab.ini --site-dir /usr/local/lib/onionlab/site
+Restart=on-failure
+RestartSec=3s
+StateDirectory=onionlab-app
+StateDirectoryMode=0700
+UMask=0077
+LimitNOFILE=4096
+TasksMax=512
+MemoryMax=512M
+
+# Sandbox: the app may only talk to loopback. Even if it were compromised it
+# could not reach the clearnet (which would reveal the server's IP address).
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_INET AF_UNIX
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+DevicePolicy=closed
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+KeyringMode=private
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target
