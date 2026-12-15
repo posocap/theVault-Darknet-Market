@@ -64,13 +64,8 @@ class Output:
     def _log_file(cls, level: str, msg: str) -> None:
         if os.geteuid() != 0:
             return
-        if not os.path.isdir(LOG_DIR):
-            # /run is a tmpfs: this log never reaches the disk and is gone
-            # after a reboot (no persistent record of admin activity).
-            try:
-                os.mkdir(LOG_DIR, 0o700)
-            except OSError:
-                return
+        if not os.path.isdir(LOG_DIR):   # created per command by cli.main()
+            return
         stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         try:
             fd = os.open(LOG_PATH, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)

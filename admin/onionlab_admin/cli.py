@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import argparse
 import sys
 import traceback
 
 from . import __version__
-from .common import Fatal, error
+from .common import LOG_DIR, Fatal, error
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -86,6 +87,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
+    if os.geteuid() == 0 and args.command != "uninstall":
+        # /run is a tmpfs: this log never reaches the disk and is gone after a
+        # reboot. Uninstall removes it and must not recreate it.
+        try:
+            os.mkdir(LOG_DIR, 0o700)
+        except OSError:
+            pass
     from . import install, ops
     handlers = {
         "install": install.install, "status": ops.status, "check": ops.check,
