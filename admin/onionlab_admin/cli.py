@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import os
 import argparse
 import sys
 import traceback
 
 from . import __version__
-from .common import LOG_DIR, Fatal, error
+from .common import LOG_DIR, STATE_DIR, Fatal, error
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -23,7 +25,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
     p.add_argument("-q", "--quiet", action="store_true", help="print only the onion URL")
     p.add_argument("--config", help="onionlab.ini to use (default: config/onionlab.ini)")
-    p.add_argument("--port", type=int, help="local app port (default 8085)")
     p.add_argument("--client-auth", action="append", metavar="KEY|generate",
                    help="restrict access to holders of this x25519 client key; 'generate' "
                         "creates a key pair and prints the private half (repeatable)")
@@ -39,6 +40,12 @@ def build_parser() -> argparse.ArgumentParser:
                         "hosting provider); manual reads [tor] bridge_lines")
     p.add_argument("--identity", metavar="DIR",
                    help="use this onion identity (e.g. a vanity key made with mkp224o)")
+    p.add_argument("--allow-direct", action="store_true",
+                   help="install without an offline bundle (this server then downloads "
+                        "packages and bridges itself, visibly to its provider)")
+    p.add_argument("--allow-weaker", action="store_true",
+                   help="install even where the full protection is impossible (containers "
+                        "without sandboxing, OpenRC, no firewall); the gaps are listed")
     p.add_argument("--allow-relay-host", action="store_true",
                    help="install even though this host runs a public Tor relay (not advised)")
 
@@ -85,6 +92,27 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+# Commands that change the system take one lock, so install, update,
+# watchdog repairs, key changes and uninstall never run at the same time.
+MUTATING = ("install", "check", "client-auth", "update", "identity", "uninstall")
+
+
+@contextlib.contextmanager
+def exclusive(wait: bool):
+    # In the root-only state directory: writable inside the watchdog's sandbox.
+    os.makedirs(STATE_DIR, 0o700, exist_ok=True)
+    fd = os.open(os.path.join(STATE_DIR, "lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+    finally:
+        os.close(fd)
+
+
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     if os.geteuid() == 0 and args.command != "uninstall":
@@ -102,6 +130,13 @@ def main(argv=None) -> int:
         "uninstall": ops.uninstall,
     }
     try:
+        if args.command in MUTATING and os.geteuid() == 0:
+            background = args.command in ("check", "update") and getattr(args, "auto", False) \
+                or (args.command == "check" and getattr(args, "quiet", False))
+            with exclusive(wait=not background) as held:
+                if not held:
+                    return 0    # another onionlab operation is running; try next time
+                return handlers[args.command](args)
         return handlers[args.command](args)
     except Fatal as exc:
         error(str(exc))

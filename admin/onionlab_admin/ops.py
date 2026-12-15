@@ -8,13 +8,13 @@ import sys
 import time
 
 from . import host, identity, tor
-from .common import (APP_DATA_DIR, CLI_PATH, CONFIG_PATH, ETC_DIR, LIB_DIR, LOG_DIR,
+from .common import (UPDATE_DIR, APP_DATA_DIR, CLI_PATH, CONFIG_PATH, ETC_DIR, LIB_DIR, LOG_DIR,
                      OPENRC_PERIODIC, OPENRC_SERVICES, STATE_DIR, SYSTEMD_UNITS, TOR_DATA_DIR,
                      TOR_RUN_DIR, TOR_USER, APP_USER, UNIT_APP, UNIT_FIREWALL, UNIT_TOR,
                      TIMER_UPDATE, TIMER_WATCHDOG, WATCHDOG_STATE_PATH, Distro, Fatal, Output,
                      Services, chown_tree, in_container, info, load_state, ok, remove_path, run, save_state, warn,
                      which, write_file)
-from .install import local_http_check
+from .install import app_check
 from .packages import Packages
 from .settings import Settings
 from .torctl import ControlError, TorControl, wait_published
@@ -125,8 +125,8 @@ def status(args) -> int:
                                         if clients else "off (anyone with the address can connect)"))
 
     # app
-    (r.ok if local_http_check(settings.app_port) else r.fail)(
-        "web app answers on 127.0.0.1:%d" % settings.app_port)
+    (r.ok if app_check(settings.proxy_protocol) else r.fail)(
+        "web app answers on its Unix socket")
     if services.kind == "systemd":
         if host.egress_block_enforced(sys.executable):
             r.ok("app sandbox blocks all non-loopback network access")
@@ -248,13 +248,13 @@ def check(args) -> int:
                 restart_tor("control socket unreachable")
 
     # app
-    if not services.is_active(app_unit) or not local_http_check(settings.app_port):
+    if not services.is_active(app_unit) or not app_check(settings.proxy_protocol):
         problems.append("web app not answering")
         if args.heal:
             warn("restarting the web app")
             services.restart(app_unit)
             time.sleep(2)
-            if local_http_check(settings.app_port):
+            if app_check(settings.proxy_protocol):
                 problems.pop()
 
     # firewall (another tool may have flushed the ruleset)
@@ -331,6 +331,7 @@ def client_auth(args) -> int:
         except Fatal:
             tor.remove_client(name)
             raise
+        tor.set_access_mode("private")
         _apply_client_change(services)
         ok("client %r authorized%s" % (name, " — the service is now PRIVATE: only authorized "
                                        "clients can reach it" if first else ""))
@@ -349,6 +350,8 @@ def client_auth(args) -> int:
             raise Fatal("removing the last client makes the service PUBLIC (reachable by anyone "
                         "with the address). Re-run with --yes to confirm.")
         tor.remove_client(args.name)
+        if len(clients) == 1:
+            tor.set_access_mode("public")     # confirmed above with --yes
         _apply_client_change(services)
         ok("client %r removed" % args.name)
         return 0
@@ -415,6 +418,10 @@ def update(args) -> int:
     settings = Settings.load(CONFIG_PATH)
     if args.auto and not settings.host("auto_updates"):
         return 0
+    if not state.get("install_complete"):
+        # Never update in the middle of (or after a failed) install: the
+        # direct updaters may not be off yet, and the bridges not chosen.
+        raise Fatal("the installation is not complete; re-run install.sh first")
     services = Services()
     distro = Distro()
     pk = Packages(distro, state)
@@ -428,7 +435,11 @@ def update(args) -> int:
     if settings.host("updates_via_tor"):
         from .torclient import tor_proxy
         try:
-            with tor_proxy(tor.tor_binary(), state.get("bridges", [])) as proxy:
+            lines = state.get("bridges", []) if settings.bridges_mode != "none" else []
+            if settings.bridges_mode != "none" and not lines:
+                raise Fatal("bridges are configured but none are recorded; run "
+                            "'onionlab check --heal' or re-run install.sh")
+            with tor_proxy(tor.tor_binary(), lines, services.kind == "systemd") as proxy:
                 pk = Packages(distro, state, proxy=proxy)
                 try:
                     _apply_updates(pk, settings, args)
@@ -487,6 +498,15 @@ def uninstall(args) -> int:
         for unit in state.get("disabled_units", []):
             if services.exists(unit):
                 info("%s stays disabled (it was only enabled by the tor package install)" % unit)
+    # Whatever happens to packages: remove our masks and turn the
+    # distribution's own update timers back on (they were on before).
+    if services.kind == "systemd":
+        for unit in state.get("masked_units", []):
+            run(["systemctl", "unmask", unit], check=False)
+        for unit in state.get("disabled_updaters", []):
+            if services.exists(unit):
+                services.enable(unit, now=True)
+                info("re-enabled %s" % unit)
 
     # files
     for path in (LIB_DIR, CLI_PATH, ETC_DIR, TOR_RUN_DIR, LOG_DIR):
@@ -502,6 +522,7 @@ def uninstall(args) -> int:
              % (TOR_DATA_DIR, APP_DATA_DIR))
 
     host.selinux_teardown(state)
+    remove_path(UPDATE_DIR)
     for name in state.get("users_created", [TOR_USER, APP_USER]):
         if which("userdel"):
             run(["userdel", name], check=False)       # also drops the user group
@@ -510,6 +531,9 @@ def uninstall(args) -> int:
         elif which("deluser"):                         # busybox
             run(["deluser", name], check=False)
             run(["delgroup", name], check=False)
+    if state.get("web_group_created"):
+        run(["groupdel", "onionlab-web"] if which("groupdel") else ["delgroup", "onionlab-web"],
+            check=False)
 
     # packages and repository
     try:

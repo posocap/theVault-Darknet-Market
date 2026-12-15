@@ -22,7 +22,7 @@ PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 APP_DEFAULTS = {
     "site": "demo",
-    "title": "onionlab",
+    "title": "Welcome",
     "static_root": "static",
     "port": "8085",
     "proxy_protocol": "yes",
@@ -45,7 +45,7 @@ class ConfigError(Exception):
 
 def read_config(path: str | None) -> configparser.ConfigParser:
     parser = configparser.ConfigParser(interpolation=None)
-    parser.read_dict({"app": APP_DEFAULTS, "captcha": {"provider": "simple"},
+    parser.read_dict({"app": APP_DEFAULTS, "captcha": {"provider": "circle"},
                       "auth": {"backend": "sqlite"}})
     if path:
         if not os.path.isfile(path):
@@ -114,7 +114,7 @@ def build(config_path: str | None, site_dir: str, state_dir: str):
 
     ctx = Context(
         config=parser, site_dir=site_dir, state_dir=state_dir,
-        title=app_cfg.get("title", "onionlab"),
+        title=app_cfg.get("title", "Welcome"),
         captcha=captcha, auth=auth,
         templates=Templates([os.path.join(site_dir, "templates"),
                              os.path.join(PACKAGE_DIR, "templates")]),

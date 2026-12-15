@@ -27,8 +27,11 @@ from __future__ import annotations
 
 import collections
 import io
+import grp
 import ipaddress
+import os
 import signal
+import stat
 import socket
 import sys
 import threading
@@ -186,12 +189,18 @@ def parse_head(head: bytes, limits: Limits):
 
 class Server:
     def __init__(self, app, host: str = "127.0.0.1", port: int = 8085,
-                 limits: Limits | None = None, proxy_protocol: bool = False):
+                 limits: Limits | None = None, proxy_protocol: bool = False,
+                 unix_path: str | None = None, socket_group: str | None = None):
         self.app = app
         self.host = host
         self.port = port
         self.limits = limits or Limits()
         self.proxy_protocol = proxy_protocol
+        # Installed mode: tor connects through a Unix socket that only it may
+        # open; there is no TCP listener at all, so local users cannot reach
+        # the app (or bypass onion client authorization) directly.
+        self.unix_path = unix_path
+        self.socket_group = socket_group
         self.rate_limiter = RateLimiter(self.limits.rate_per_second, self.limits.rate_burst)
         self._slots = threading.BoundedSemaphore(self.limits.max_connections)
         self._sock: socket.socket | None = None
@@ -199,11 +208,33 @@ class Server:
 
     # ------------------------------------------------------------ lifecycle
     def bind(self) -> None:
+        if self.unix_path:
+            self._bind_unix()
+            return
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind((self.host, self.port))
         sock.listen(256)
         self.port = sock.getsockname()[1]
+        self._sock = sock
+
+    def _bind_unix(self) -> None:
+        path = self.unix_path
+        try:
+            if stat.S_ISSOCK(os.lstat(path).st_mode):
+                os.unlink(path)                  # stale socket from a previous run
+        except FileNotFoundError:
+            pass
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        old = os.umask(0o177)
+        try:
+            sock.bind(path)
+        finally:
+            os.umask(old)
+        if self.socket_group:
+            os.chown(path, -1, grp.getgrnam(self.socket_group).gr_gid)
+            os.chmod(path, 0o660)
+        sock.listen(256)
         self._sock = sock
 
     def serve_forever(self) -> None:
@@ -239,7 +270,7 @@ class Server:
         try:
             self._handle(conn)
         except Exception:  # never let one connection kill the worker silently
-            sys.stderr.write("onionlab: connection handler error:\n" + traceback.format_exc())
+            sys.stderr.write("connection handler error:\n" + traceback.format_exc())
         finally:
             _close(conn)
             self._slots.release()
@@ -271,9 +302,11 @@ class Server:
         method = "GET"
         try:
             if self.proxy_protocol:
-                # tor writes the PROXY line first; direct local clients (the
-                # watchdog's health probe) do not, and are treated as local.
+                # tor writes the PROXY line first. On the Unix socket it is
+                # mandatory; on a TCP preview, clients without it are local.
                 end = self._recv_until(conn, buf, b"\r\n", deadline, 108)
+                if self.unix_path and not buf.startswith(b"PROXY "):
+                    raise HttpError(400, close_silently=True)
                 if buf.startswith(b"PROXY "):
                     try:
                         circuit_id = parse_proxy_v1(bytes(buf[:end]))
@@ -372,7 +405,7 @@ class Server:
             if "status" not in state:
                 raise RuntimeError("application did not call start_response")
         except Exception:
-            sys.stderr.write("onionlab: application error:\n" + traceback.format_exc())
+            sys.stderr.write("application error:\n" + traceback.format_exc())
             self._send_error(conn, 500, method)
             return
         body = b"".join(chunks)
@@ -414,8 +447,9 @@ def _close(conn: socket.socket) -> None:
     conn.close()
 
 
-def run(app, host: str, port: int, limits: Limits, proxy_protocol: bool) -> None:
-    server = Server(app, host, port, limits, proxy_protocol)
+def run(app, host: str, port: int, limits: Limits, proxy_protocol: bool,
+        unix_path: str | None = None, socket_group: str | None = None) -> None:
+    server = Server(app, host, port, limits, proxy_protocol, unix_path, socket_group)
     server.bind()
 
     def _stop(signum, frame):
@@ -423,6 +457,6 @@ def run(app, host: str, port: int, limits: Limits, proxy_protocol: bool) -> None
 
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
-    sys.stderr.write("onionlab: listening on %s:%d\n" % (host, server.port))
+    sys.stderr.write("listening on %s\n" % (unix_path or "%s:%d" % (host, server.port)))
     sys.stderr.flush()
     server.serve_forever()

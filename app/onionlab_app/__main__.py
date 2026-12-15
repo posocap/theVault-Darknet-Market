@@ -18,6 +18,8 @@ def main(argv=None) -> int:
     parser.add_argument("--state-dir", default=os.environ.get("STATE_DIRECTORY", "/var/lib/onionlab-app"))
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, help="override [app] port (e.g. for previews)")
+    parser.add_argument("--socket", help="listen on this Unix socket only (installed mode)")
+    parser.add_argument("--socket-group", help="group allowed to connect to --socket")
     parser.add_argument("--no-proxy-protocol", action="store_true",
                         help="ignore [app] proxy_protocol (local previews)")
     parser.add_argument("--check", action="store_true",
@@ -38,12 +40,13 @@ def main(argv=None) -> int:
         port = args.port if args.port is not None else cfg.getint("port")
         proxy = cfg.getboolean("proxy_protocol") and not args.no_proxy_protocol
     except (ConfigError, ValueError, OSError) as exc:
-        sys.stderr.write("onionlab-app: configuration error: %s\n" % exc)
+        sys.stderr.write("configuration error: %s\n" % exc)
         return 2
     if args.check:
-        print("onionlab-app: configuration OK (site=%s, port=%d)" % (cfg.get("site"), port))
+        print("configuration OK (site=%s)" % cfg.get("site"))
         return 0
-    run(wsgi_app, "127.0.0.1" if args.host == "localhost" else args.host, port, limits, proxy)
+    run(wsgi_app, "127.0.0.1" if args.host == "localhost" else args.host, port, limits, proxy,
+        args.socket, args.socket_group)
     return 0
 
 

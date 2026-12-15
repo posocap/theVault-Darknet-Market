@@ -36,20 +36,46 @@ find_python() {
   return 1
 }
 
+# Verify an offline bundle before using any of it: its SHA256SUMS must carry
+# an SSH signature (ssh-keygen -Y sign) by a key in root's or the invoking
+# admin's authorized_keys, every listed file must match, and it must be built
+# for this exact system.
+verify_bundle() {
+  b=$1
+  command -v ssh-keygen >/dev/null 2>&1 || die "ssh-keygen is needed to verify the bundle"
+  [ -f "$b/SHA256SUMS.sig" ] || die "the offline bundle is not signed; rebuild it with your SSH key"
+  allowed=$(mktemp)
+  for f in /root/.ssh/authorized_keys ${SUDO_USER:+$(getent passwd "$SUDO_USER" | cut -d: -f6)/.ssh/authorized_keys}; do
+    [ -r "$f" ] || continue
+    grep -oE '(ssh-(ed25519|rsa)|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com) [A-Za-z0-9+/]+=*' "$f" \
+      | sed 's/^/admin namespaces="package-bundle" /' >> "$allowed"
+  done
+  [ -s "$allowed" ] || { rm -f "$allowed"; die "no administrator SSH key to verify the bundle against"; }
+  ssh-keygen -Y verify -f "$allowed" -I admin -n package-bundle -s "$b/SHA256SUMS.sig" \
+    < "$b/SHA256SUMS" >/dev/null 2>&1 || { rm -f "$allowed"; die "the offline bundle's signature does not match any administrator key"; }
+  rm -f "$allowed"
+  (cd "$b" && sha256sum -c --quiet --strict SHA256SUMS) \
+    || die "the offline bundle failed its checksum verification; rebuild it"
+  # shellcheck disable=SC1091
+  . /etc/os-release
+  bid=$(sed -n 's/^ *"id": "\(.*\)",*$/\1/p' "$b/manifest.json" | head -1)
+  bver=$(sed -n 's/^ *"version": "\(.*\)",*$/\1/p' "$b/manifest.json" | head -1)
+  [ "$bid" = "$ID" ] || die "the offline bundle is for $bid, this system is $ID"
+  case "$VERSION_ID" in "$bver"|"$bver".*) ;; *) die "the offline bundle is for $bid $bver, this system is $ID $VERSION_ID" ;; esac
+}
+
 install_python() {
   [ -r /etc/os-release ] || die "cannot identify this system (/etc/os-release missing)"
   # shellcheck disable=SC1091
   . /etc/os-release
   say "installing Python 3 (needed by the installer)"
   B="$REPO/bundle"
-  if [ -f "$B/manifest.json" ]; then
-    # Offline bundle: verify every file, then install only from it. Never
-    # fall back to downloading.
-    (cd "$B" && sha256sum -c --quiet --strict SHA256SUMS) \
-      || die "the offline bundle failed its checksum verification; rebuild it"
+  if [ -e "$B/manifest.json" ]; then
+    verify_bundle "$B"
     if command -v apt-get >/dev/null 2>&1; then
       T=$(mktemp -d)
       mkdir -p "$T/parts" "$T/lists/partial"
+      # trusted=yes only after the signature and every checksum were verified.
       echo "deb [trusted=yes] file:$B/pkgs ./" > "$T/parts/bundle.list"
       set -- -o Dir::Etc::SourceList=/dev/null -o "Dir::Etc::SourceParts=$T/parts" \
              -o "Dir::State::Lists=$T/lists" -o APT::Sandbox::User=root
@@ -58,7 +84,9 @@ install_python() {
       rm -rf "$T"
     elif command -v dnf >/dev/null 2>&1; then
       T=$(mktemp -d)
-      printf '[onionlab-bundle]\nname=onionlab bundle\nbaseurl=file://%s/pkgs\ngpgcheck=0\n' "$B" \
+      KEYS=$(for k in "$B"/meta/keys/*; do [ -f "$k" ] && printf 'file://%s ' "$k"; done)
+      [ -n "$KEYS" ] || die "the offline bundle carries no signing keys; rebuild it"
+      printf '[bundle]\nname=bundle\nbaseurl=file://%s/pkgs\ngpgcheck=1\ngpgkey=%s\n' "$B" "$KEYS" \
         > "$T/bundle.repo"
       dnf -y -q --setopt=reposdir="$T" install python3
       rm -rf "$T"

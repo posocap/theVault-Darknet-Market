@@ -3,6 +3,7 @@ Description=onionlab: health check and self-healing (local checks only, no tor t
 After=onionlab-tor.service onionlab-app.service
 
 [Service]
+LimitCORE=0
 Type=oneshot
 ExecStart=@PYTHON@ -I -B /usr/local/sbin/onionlab check --heal --quiet
 # Needs: control socket + cookie (root), systemctl (D-Bus), nft (netlink).

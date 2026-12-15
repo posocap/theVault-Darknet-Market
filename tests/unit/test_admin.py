@@ -22,18 +22,19 @@ def write(path, text):
 
 class TorrcTests(unittest.TestCase):
     def test_service_only_instance(self):
-        rc = tor.render_torrc(8085, True, True, 32, "stdout")
+        rc = tor.render_torrc(True, True, 32, "stdout")
         lines = rc.splitlines()
-        for required in ("SocksPort 0", "HiddenServicePort 80 127.0.0.1:8085",
+        for required in ("SocksPort 0", "HiddenServicePort 80 unix:/run/onionlab-app/http.sock",
                          "HiddenServiceEnableIntroDoSDefense 1", "HiddenServicePoWDefensesEnabled 1",
                          "HiddenServiceExportCircuitID haproxy", "HiddenServiceMaxStreams 32",
                          "CookieAuthentication 1", "SafeLogging 1"):
             self.assertIn(required, lines)
         self.assertTrue(any(l.startswith("ControlPort unix:") for l in lines))
         self.assertFalse(any(l.startswith("ControlPort ") and "unix:" not in l for l in lines))
+        self.assertFalse(any("127.0.0.1:" in l for l in lines if l.startswith("HiddenServicePort")))
 
     def test_optional_features_off(self):
-        rc = tor.render_torrc(9000, False, False, 8, "syslog")
+        rc = tor.render_torrc(False, False, 8, "syslog")
         self.assertNotIn("PoW", rc)
         self.assertNotIn("ExportCircuitID", rc)
         self.assertIn("Log notice syslog", rc)
@@ -180,23 +181,23 @@ class TorControlParsingTests(unittest.TestCase):
 
 
 class BridgeLineTests(unittest.TestCase):
-    OBFS4 = ("obfs4 192.0.2.10:443 0123456789ABCDEF0123456789ABCDEF01234567 "
+    OBFS4 = ("obfs4 37.218.245.10:443 0123456789ABCDEF0123456789ABCDEF01234567 "
              "cert=AbCdEf+/0123456789abcdefABCDEF iat-mode=0")
     WEBTUNNEL = ("webtunnel [2001:db8::1]:443 0123456789ABCDEF0123456789ABCDEF01234567 "
                  "url=https://example.com/path ver=0.0.1")
 
     def test_valid(self):
-        self.assertEqual(bridges.parse_line(self.OBFS4)[0:3], ("obfs4", "192.0.2.10", 443))
+        self.assertEqual(bridges.parse_line(self.OBFS4)[0:3], ("obfs4", "37.218.245.10", 443))
         self.assertEqual(bridges.parse_line("Bridge " + self.OBFS4)[0], "obfs4")
         self.assertEqual(bridges.parse_line(self.WEBTUNNEL)[1], "2001:db8::1")
 
     def test_rejects_injection_and_junk(self):
         bad = [self.OBFS4 + "\nClientTransportPlugin obfs4 exec /bin/sh",
-               "obfs4 192.0.2.10:443 0123456789ABCDEF0123456789ABCDEF01234567",       # no cert
+               "obfs4 37.218.245.10:443 0123456789ABCDEF0123456789ABCDEF01234567",       # no cert
                "snowflake 192.0.2.3:80 0123456789ABCDEF0123456789ABCDEF01234567 url=x",
                "webtunnel 192.0.2.10:443 0123456789ABCDEF0123456789ABCDEF01234567 url=http://x/",
                "obfs4 999.1.1.1:443 0123456789ABCDEF0123456789ABCDEF01234567 cert=x",
-               "obfs4 192.0.2.10:70000 0123456789ABCDEF0123456789ABCDEF01234567 cert=x",
+               "obfs4 37.218.245.10:70000 0123456789ABCDEF0123456789ABCDEF01234567 cert=x",
                "ClientTransportPlugin obfs4 exec /bin/sh", ""]
         for line in bad:
             self.assertIsNone(bridges.parse_line(line), line)
@@ -248,38 +249,64 @@ class WizardTests(unittest.TestCase):
             compile(source, name, "exec")
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class BridgeSelectionTest(unittest.TestCase):
-    def test_mix_of_types_fastest_first_and_exclusions(self):
-        from onionlab_admin import bridges
-        fpr = "A" * 40
-        obfs = ["obfs4 192.0.2.%d:443 %s cert=%s iat-mode=0" % (i, fpr, "c" * 70) for i in range(1, 6)]
-        web = ["webtunnel [2001:db8::%d]:443 %s url=https://w%d.example/p ver=0.0.1" % (i, fpr, i)
-               for i in range(1, 3)]
-        lines = [l for l in obfs + web if bridges.parse_line(l)]
-        self.assertEqual(len(lines), 7)
-        speed = {"192.0.2.1": None, "192.0.2.2": 0.5, "192.0.2.3": 0.1, "192.0.2.4": 0.2,
-                 "192.0.2.5": 0.3}
-        orig = (bridges.pt_binary, bridges.fetch, bridges.latency)
-        bridges.pt_binary = lambda: ("/usr/bin/lyrebird", ["obfs4", "webtunnel"])
-        bridges.fetch = lambda t: lines
-        bridges.latency = lambda p, timeout=10.0: speed.get(p[1], 0.4)
-        try:
-            chosen = bridges.select("auto", [], exclude=[bridges.key(obfs[2])])
-        finally:
-            bridges.pt_binary, bridges.fetch, bridges.latency = orig
-        self.assertEqual(len(chosen), bridges.MAX_BRIDGES)
-        self.assertTrue(chosen[0].startswith("obfs4 192.0.2.4"))   # fastest left after exclusion
-        self.assertEqual(sum(l.startswith("webtunnel") for l in chosen), 2)  # both types used
-        self.assertFalse(any("192.0.2.1:" in l or "192.0.2.3:" in l for l in chosen))
+    FPR = "A" * 40
+    CERT = "c" * 70
 
+    def obfs4(self, ip):
+        return "obfs4 %s:443 %s cert=%s iat-mode=0" % (ip, self.FPR, self.CERT)
+
+    def web(self, host):
+        return ("webtunnel [2001:db8::1]:443 %s url=https://%s/p ver=0.0.1"
+                % (self.FPR, host))
+
+    def test_destinations_are_validated(self):
+        from onionlab_admin import bridges
+        self.assertIsNotNone(bridges.parse_line(self.obfs4("37.218.245.14")))
+        for ip in ("127.0.0.1", "10.0.0.5", "192.168.1.1", "169.254.169.254", "192.0.2.1",
+                   "[::1]", "[fe80::1]"):
+            self.assertIsNone(bridges.parse_line(self.obfs4(ip)), ip)
+        self.assertIsNotNone(bridges.parse_line(self.web("bridge.example.org")))
+        for host in ("127.0.0.1", "10.1.2.3", "user@bridge.example.org", "localhost",
+                     "printer.local", "x.onion"):
+            self.assertIsNone(bridges.parse_line(self.web(host)), host)
+        dup = self.obfs4("37.218.245.14") + " cert=" + self.CERT
+        self.assertIsNone(bridges.parse_line(dup))
+        self.assertIsNone(bridges.parse_line(self.obfs4("37.218.245.14") + " evil=1"))
+        self.assertEqual(bridges.key(self.web("bridge.example.org")), "webtunnel bridge.example.org")
+
+    def test_random_mix_of_types_without_probing_and_exclusions(self):
+        from onionlab_admin import bridges
+        obfs = [self.obfs4("37.218.245.%d" % i) for i in range(1, 6)]
+        web = [self.web("w%d.example.org" % i) for i in range(1, 3)]
+        orig = bridges.pt_binary
+        bridges.pt_binary = lambda: ("/usr/bin/lyrebird", ("obfs4", "webtunnel"))
+        try:
+            chosen = bridges.select("auto", [], exclude=[bridges.key(obfs[0])], pool=obfs + web)
+        finally:
+            bridges.pt_binary = orig
+        self.assertEqual(len(chosen), bridges.MAX_BRIDGES)
+        self.assertEqual(sum(l.startswith("webtunnel") for l in chosen), 2)   # both types used
+        self.assertNotIn(obfs[0], chosen)
 
 class OfflineBundleTest(unittest.TestCase):
-    def _bundle(self, tmp, tamper=False, extra=False):
-        import hashlib, json, os
+    def setUp(self):
+        import shutil, subprocess, tempfile
+        if not shutil.which("ssh-keygen"):
+            self.skipTest("ssh-keygen not available")
+        self.keydir = tempfile.TemporaryDirectory()
+        self.key = os.path.join(self.keydir.name, "k")
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", self.key], check=True)
+        with open(self.key + ".pub") as fh:
+            self.pub = " ".join(fh.read().split()[:2])
+
+    def tearDown(self):
+        self.keydir.cleanup()
+
+    def _bundle(self, tmp, tamper=False, extra=False, unsigned=False, extra_meta=False):
+        import hashlib, json, subprocess
         os.makedirs(os.path.join(tmp, "pkgs"))
         os.makedirs(os.path.join(tmp, "meta"))
         files = {"pkgs/Packages": b"Package: tor\nVersion: 1\n\nPackage: lyrebird\n",
@@ -292,11 +319,17 @@ class OfflineBundleTest(unittest.TestCase):
                     "files": {r: hashlib.sha256(d).hexdigest() for r, d in files.items()}}
         with open(os.path.join(tmp, "manifest.json"), "w") as fh:
             json.dump(manifest, fh)
+        if not unsigned:
+            subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-f", self.key, "-n",
+                            "package-bundle", os.path.join(tmp, "manifest.json")], check=True)
         if tamper:
             with open(os.path.join(tmp, "pkgs/tor_1_amd64.deb"), "wb") as fh:
                 fh.write(b"evil")
         if extra:
             with open(os.path.join(tmp, "pkgs/sneaky.deb"), "wb") as fh:
+                fh.write(b"x")
+        if extra_meta:
+            with open(os.path.join(tmp, "meta/tor.sources"), "wb") as fh:
                 fh.write(b"x")
 
     def _distro(self, ident="debian", version="13"):
@@ -313,18 +346,29 @@ class OfflineBundleTest(unittest.TestCase):
             self.skipTest("fixture is amd64")
         with tempfile.TemporaryDirectory() as tmp:
             self._bundle(tmp)
-            b = offline.Bundle(tmp, self._distro())
+            b = offline.Bundle(tmp, self._distro(), [self.pub])
             self.assertEqual(b.names, {"tor", "lyrebird"})
             self.assertEqual(b.bridges, ["obfs4 x"])
             with self.assertRaises(Fatal):
-                offline.Bundle(tmp, self._distro("fedora", "43"))
+                offline.Bundle(tmp, self._distro("fedora", "43"), [self.pub])
             with self.assertRaises(Fatal):
-                offline.Bundle(tmp, self._distro("debian", "12"))
-        for kind in ("tamper", "extra"):
+                offline.Bundle(tmp, self._distro("debian", "12"), [self.pub])
+            other = tempfile.TemporaryDirectory()
+            import subprocess
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f",
+                            os.path.join(other.name, "o")], check=True)
+            with open(os.path.join(other.name, "o.pub")) as fh:
+                wrong = " ".join(fh.read().split()[:2])
+            with self.assertRaises(Fatal):                 # signed by someone else
+                offline.Bundle(tmp, self._distro(), [wrong])
+            with self.assertRaises(Fatal):                 # no admin keys at all
+                offline.Bundle(tmp, self._distro(), [])
+            other.cleanup()
+        for kind in ("tamper", "extra", "unsigned", "extra_meta"):
             with tempfile.TemporaryDirectory() as tmp:
                 self._bundle(tmp, **{kind: True})
                 with self.assertRaises(Fatal):
-                    offline.Bundle(tmp, self._distro())
+                    offline.Bundle(tmp, self._distro(), [self.pub])
 
     def test_packages_never_download_outside_bundle(self):
         from onionlab_admin import packages
@@ -357,20 +401,27 @@ class OfflineBundleTest(unittest.TestCase):
             pk.close()
         self.assertFalse(os.path.exists(env["APT_CONFIG"]))
 
-    def test_update_tor_client_command(self):
+    def test_update_tor_client_config(self):
         from onionlab_admin import torclient, bridges
+        from onionlab_admin.common import Fatal
+        text = torclient.torrc_text([])
+        self.assertIn("SocksPort 127.0.0.1:auto", text)
+        self.assertIn("ControlPort 0", text)
+        self.assertNotIn("UseBridges", text)
         orig = bridges.pt_binary
-        bridges.pt_binary = lambda: ("/usr/bin/lyrebird", ["obfs4"])
         try:
-            cmd = torclient.command("/usr/bin/tor", 1111, 2222, ["obfs4 1.2.3.4:5 X cert=y"])
+            bridges.pt_binary = lambda: ("/usr/bin/lyrebird", ("obfs4", "webtunnel"))
+            text = torclient.torrc_text(["obfs4 1.2.3.4:5 X cert=y"])
+            self.assertIn("UseBridges 1", text)
+            self.assertIn("Bridge obfs4 1.2.3.4:5 X cert=y", text)
+            bridges.pt_binary = lambda: (None, ())
+            with self.assertRaises(Fatal):        # never silently direct
+                torclient.torrc_text(["obfs4 1.2.3.4:5 X cert=y"])
         finally:
             bridges.pt_binary = orig
-        self.assertIn("127.0.0.1:1111", cmd)
-        self.assertIn("127.0.0.1:2222", cmd)
-        self.assertEqual(cmd[cmd.index("--ControlPort") + 1], "0")
-        self.assertIn("--UseBridges", cmd)
-        self.assertEqual(cmd[cmd.index("--Bridge") + 1], "obfs4 1.2.3.4:5 X cert=y")
-
+        self.assertEqual(torclient._port('"127.0.0.1:41234"'), 41234)
+        with self.assertRaises(Fatal):
+            torclient._port("")
 
 class HardeningTest(unittest.TestCase):
     def test_sysctl_set_is_sane(self):
@@ -392,3 +443,7 @@ class HardeningTest(unittest.TestCase):
         for name in ("onionlab-tor.openrc", "onionlab-app.openrc"):
             with open(os.path.join(units, name)) as fh:
                 self.assertIn('rc_ulimit="-c 0"', fh.read())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -46,8 +46,20 @@ podman cp "$tmp/." "$NAME:/src"
 rm -rf "$tmp"
 # WITH_BUNDLE=1: ship ./bundle and remove every system package source first,
 # so the install can only succeed if it needs no package downloads at all.
+BUNDLE_PUBKEY=
 if [ "${WITH_BUNDLE:-0}" = 1 ]; then
-  podman cp "${BUNDLE:-$REPO/bundle}" "$NAME:/src/bundle"
+  # Sign a copy with a throwaway key, as the operator would with theirs; the
+  # test server trusts that key (e2e.sh adds it to authorized_keys).
+  sb=$(mktemp -d)
+  cp -r "${BUNDLE:-$REPO/bundle}" "$sb/bundle"
+  rm -f "$sb/bundle/"*.sig
+  ssh-keygen -q -t ed25519 -N "" -f "$sb/key"
+  for f in manifest.json SHA256SUMS; do
+    ssh-keygen -q -Y sign -f "$sb/key" -n package-bundle "$sb/bundle/$f"
+  done
+  BUNDLE_PUBKEY=$(cut -d' ' -f1,2 "$sb/key.pub")
+  podman cp "$sb/bundle" "$NAME:/src/bundle"
+  rm -rf "$sb"
   podman exec "$NAME" sh -c 'rm -f /etc/apt/sources.list /etc/apt/sources.list.d/* \
     /etc/yum.repos.d/*.repo; rm -rf /var/lib/apt/lists/*'
 fi
@@ -61,4 +73,9 @@ i=0
 until podman exec "$NAME" systemctl is-system-running 2>/dev/null | grep -qE 'running|degraded'; do
   i=$((i + 1)); [ $i -lt 60 ] || { echo "container systemd did not start" >&2; exit 1; }; sleep 1
 done
-podman exec -e EXTRA_INSTALL_ARGS="${EXTRA_INSTALL_ARGS:-}" "$NAME" sh /src/tests/integration/e2e.sh
+# Without a bundle the installer refuses unless told to fetch directly.
+[ "${WITH_BUNDLE:-0}" = 1 ] || EXTRA_INSTALL_ARGS="--allow-direct ${EXTRA_INSTALL_ARGS:-}"
+# Rootless containers cannot apply every sandbox option.
+EXTRA_INSTALL_ARGS="--allow-weaker ${EXTRA_INSTALL_ARGS:-}"
+podman exec -e EXTRA_INSTALL_ARGS="${EXTRA_INSTALL_ARGS:-}" -e BUNDLE_PUBKEY="$BUNDLE_PUBKEY" \
+  "$NAME" sh /src/tests/integration/e2e.sh

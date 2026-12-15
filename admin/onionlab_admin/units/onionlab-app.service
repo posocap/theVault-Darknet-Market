@@ -1,5 +1,5 @@
 [Unit]
-Description=onionlab: web application (loopback only, behind the onion service)
+Description=onionlab: web application (Unix socket only, behind the onion service)
 Documentation=file:///usr/local/lib/onionlab/README.md
 After=network.target onionlab-tor.service
 
@@ -7,11 +7,13 @@ After=network.target onionlab-tor.service
 Type=simple
 User=onionlab-app
 Group=onionlab-app
-ExecStart=@PYTHON@ -I -B /usr/local/lib/onionlab/onionlab-app --config /etc/onionlab/onionlab.ini --site-dir /usr/local/lib/onionlab/site
+ExecStart=@PYTHON@ -I -B /usr/local/lib/onionlab/onionlab-app --config /etc/onionlab/onionlab.ini --site-dir /usr/local/lib/onionlab/site --socket /run/onionlab-app/http.sock --socket-group onionlab-web
 Restart=on-failure
 RestartSec=3s
 StateDirectory=onionlab-app
 StateDirectoryMode=0700
+RuntimeDirectory=onionlab-app
+RuntimeDirectoryMode=0755
 UMask=0077
 LimitNOFILE=4096
 # No core dumps: they would put keys and secrets on disk.
@@ -19,11 +21,13 @@ LimitCORE=0
 TasksMax=512
 MemoryMax=512M
 
-# Sandbox: the app may only talk to loopback. Even if it were compromised it
-# could not reach the clearnet (which would reveal the server's IP address).
+# Sandbox: no network at all. tor reaches the app through a Unix socket; even
+# compromised, the app could not reach the clearnet (which would reveal the
+# server's IP address) or any local service. The firewall adds a per-user
+# rule on top (and is the enforcement on OpenRC).
+PrivateNetwork=yes
 IPAddressDeny=any
-IPAddressAllow=localhost
-RestrictAddressFamilies=AF_INET AF_UNIX
+RestrictAddressFamilies=AF_UNIX
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=

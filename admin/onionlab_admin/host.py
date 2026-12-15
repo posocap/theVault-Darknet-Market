@@ -19,7 +19,7 @@ import re
 import socket
 import struct
 
-from .common import (NFT_PATH, SSHD_DROPIN, TOR_DATA_DIR, TOR_RUN_DIR, TORRC_PATH, Fatal, Services, in_container, info, ok, restorecon, run,
+from .common import (APP_USER, UPDATE_DIR, NFT_PATH, SSHD_DROPIN, TOR_DATA_DIR, TOR_RUN_DIR, TORRC_PATH, Fatal, Services, in_container, info, ok, restorecon, run,
                      selinux_enabled, warn, which, write_file)
 
 # ======================================================================= sockets
@@ -207,6 +207,38 @@ def admins_with_keys(conf: dict) -> list:
     return found
 
 
+def admin_public_keys() -> list:
+    """'type base64' of every key in the administrators' authorized_keys
+    files (as sshd resolves them). Used to verify signed package bundles."""
+    conf = sshd_effective() if sshd_binary() else {}
+    patterns = []
+    for value in conf.get("authorizedkeysfile", [".ssh/authorized_keys .ssh/authorized_keys2"]):
+        patterns.extend(value.split())
+    keys = []
+    for user in admin_users():
+        for pattern in patterns:
+            path = pattern.replace("%h", user.pw_dir).replace("%u", user.pw_name).replace("%%", "%")
+            if not path.startswith("/"):
+                path = os.path.join(user.pw_dir, path)
+            try:
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    lines = fh.readlines()
+            except OSError:
+                continue
+            for line in lines:
+                if line.lstrip().startswith("#"):
+                    continue
+                m = PUBKEY_RE.search(line)
+                if m and "cert-authority" not in line[:m.start()]:
+                    keys.append("%s %s" % (m.group(1), m.group(2)))
+    return list(dict.fromkeys(keys))
+
+
+PUBKEY_RE = re.compile(r"(?:^|\s)((?:ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-nistp(?:256|384|521)|"
+                       r"sk-(?:ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com))\s+"
+                       r"([A-Za-z0-9+/]+={0,3})(?:\s|$)")
+
+
 # Hybrid post-quantum key exchanges, best first. Each pairs a PQ KEM with
 # X25519, so a session is safe if EITHER holds ("harvest now, decrypt later").
 PQ_KEX = ("mlkem768x25519-sha256", "sntrup761x25519-sha512", "sntrup761x25519-sha512@openssh.com")
@@ -262,9 +294,8 @@ def harden_sshd(services: Services, state: dict) -> None:
             break
     else:
         os.unlink(SSHD_DROPIN)
-        warn("sshd rejected the hardening drop-in; left SSH configuration unchanged: %s"
-             % check.stderr.strip()[-300:])
-        return
+        raise Fatal("sshd rejected the key-only drop-in, so key-only SSH cannot be enforced "
+                    "(nothing was published): %s" % check.stderr.strip()[-300:])
     effective_kex = sshd_effective().get("kexalgorithms", [""])[0].split(",")
     if pq and effective_kex and effective_kex[0] in PQ_KEX:
         ok("SSH prefers post-quantum hybrid key exchange (%s)" % effective_kex[0])
@@ -272,7 +303,8 @@ def harden_sshd(services: Services, state: dict) -> None:
         info("this OpenSSH has no post-quantum key exchange (needs OpenSSH >= 8.5; "
              "9.9+ for ML-KEM); upgrade the OS to get it")
     state["sshd_dropin"] = True
-    _reload_sshd(services)
+    if not _reload_sshd(services):
+        raise Fatal("sshd did not accept a reload; key-only SSH is not in effect")
     effective = sshd_effective()
     methods = effective.get("authenticationmethods", ["?"])[0]
     if methods != "publickey" or effective.get("passwordauthentication", ["?"])[0] != "no":
@@ -288,13 +320,18 @@ def unharden_sshd(services: Services) -> None:
         _reload_sshd(services)
 
 
-def _reload_sshd(services: Services) -> None:
+def _reload_sshd(services: Services) -> bool:
+    """Reload a running sshd. Socket-activated sshd (Ubuntu's ssh.socket)
+    reads the configuration per connection and needs none. True on success."""
     if services.kind == "systemd":
+        good = True
         for unit in ("ssh.service", "sshd.service"):
             if services.is_active(unit):
-                run(["systemctl", "reload", unit], check=False)
-    else:
-        run(["rc-service", "sshd", "reload"], check=False)
+                good = run(["systemctl", "reload", unit], check=False).returncode == 0 and good
+        return good
+    if run(["rc-service", "sshd", "status"], check=False).returncode != 0:
+        return True
+    return run(["rc-service", "sshd", "reload"], check=False).returncode == 0
 
 
 # ======================================================================= egress
@@ -391,7 +428,21 @@ def render_firewall(ssh: set, allowed: list) -> str:
         rules.append("    tcp dport { %s } ct state new accept" % ", ".join(map(str, tcp)))
     if udp:
         rules.append("    udp dport { %s } accept" % ", ".join(map(str, udp)))
-    rules += ["  }", "}", ""]
+    rules.append("  }")
+    try:
+        app_uid = pwd.getpwnam(APP_USER).pw_uid
+    except KeyError:
+        app_uid = None
+    if app_uid is not None:
+        # The web app talks to tor over a Unix socket and needs no IP at all:
+        # even compromised, it cannot reach the clearnet (which would reveal
+        # this server's address) or local services. Enforced here for every
+        # init system, in addition to systemd's PrivateNetwork.
+        rules += ["  chain output {",
+                  "    type filter hook output priority filter - 5; policy accept;",
+                  "    meta skuid %d reject" % app_uid,
+                  "  }"]
+    rules += ["}", ""]
     return "\n".join(rules)
 
 
@@ -480,6 +531,7 @@ SELINUX_CONTEXTS = (
     (TOR_DATA_DIR + "(/.*)?", "tor_var_lib_t"),
     (TOR_RUN_DIR + "(/.*)?", "tor_var_run_t"),
     (TORRC_PATH, "tor_etc_t"),
+    (UPDATE_DIR + "(/.*)?", "tor_var_lib_t"),
 )
 
 
@@ -500,7 +552,7 @@ def selinux_setup(packages, state: dict) -> None:
         else:
             run([semanage, "fcontext", "-a", "-t", setype, spec])
     state["selinux_fcontexts"] = [spec for spec, _ in SELINUX_CONTEXTS]
-    for path in (TOR_DATA_DIR, TORRC_PATH):
+    for path in (TOR_DATA_DIR, TORRC_PATH, UPDATE_DIR):
         if os.path.exists(path):
             restorecon(path, recursive=True)
     ok("SELinux: tor instance paths labelled for the standard tor policy")

@@ -239,24 +239,24 @@ class CaptchaTests(unittest.TestCase):
 
     def _issue(self):
         html = self.c.challenge()
-        cid = html.split('name="captcha_id" value="')[1].split('"')[0]
+        cid = html.split('name="%s" value="' % self.c.id_field)[1].split('"')[0]
         return cid, self.c._pending[cid][0]
 
     def test_single_use(self):
         cid, answer = self._issue()
-        self.assertTrue(self.c.verify({"captcha_id": cid, "captcha_answer": answer.lower()}))
-        self.assertFalse(self.c.verify({"captcha_id": cid, "captcha_answer": answer}))
+        self.assertTrue(self.c.verify({self.c.id_field: cid, self.c.answer_field: answer.lower()}))
+        self.assertFalse(self.c.verify({self.c.id_field: cid, self.c.answer_field: answer}))
 
     def test_wrong_answer_burns_challenge(self):
         cid, answer = self._issue()
-        self.assertFalse(self.c.verify({"captcha_id": cid, "captcha_answer": "XXXXX"}))
-        self.assertFalse(self.c.verify({"captcha_id": cid, "captcha_answer": answer}))
+        self.assertFalse(self.c.verify({self.c.id_field: cid, self.c.answer_field: "XXXXX"}))
+        self.assertFalse(self.c.verify({self.c.id_field: cid, self.c.answer_field: answer}))
 
     def test_expiry_and_bound(self):
         cid, answer = self._issue()
         a, seed, _exp = self.c._pending[cid]
         self.c._pending[cid] = (a, seed, time.monotonic() - 1)   # expired
-        self.assertFalse(self.c.verify({"captcha_id": cid, "captcha_answer": answer}))
+        self.assertFalse(self.c.verify({self.c.id_field: cid, self.c.answer_field: answer}))
         self.c.max_pending = 50
         for _ in range(200):
             self.c.challenge()
@@ -352,15 +352,29 @@ class DemoFlowTests(unittest.TestCase):
 
     def form_fields(self, page):
         token = page.split('name="csrf_token" value="')[1].split('"')[0]
-        cid = page.split('name="captcha_id" value="')[1].split('"')[0]
-        answer = self.app_captcha()._pending[cid][0]
-        return {"csrf_token": token, "captcha_id": cid, "captcha_answer": answer}
+        c = self.app_captcha()
+        cid = page.split('name="%s" value="' % c.id_field)[1].split('"')[0]
+        fields = {"csrf_token": token, c.id_field: cid}
+        if hasattr(c, "answer_field"):                       # typed characters
+            fields[c.answer_field] = c._pending[cid][0]
+        else:                                                # click the open shape
+            cx, cy, _r = c._pending[cid][1]
+            fields[c.click_field + ".x"], fields[c.click_field + ".y"] = str(cx), str(cy)
+        return fields
+
+    def wrong_answer(self, fields):
+        c = self.app_captcha()
+        if hasattr(c, "answer_field"):
+            fields[c.answer_field] = "WRONG"
+        else:
+            fields[c.click_field + ".x"] = "-1"
 
     def app_captcha(self):
         # The demo's captcha instance is reachable through the router's routes.
-        for prefix, _m, handler in self.app.router._prefix:
-            if prefix == "/captcha/":
-                return handler.__self__
+        for _prefix, _m, handler in self.app.router._prefix:
+            owner = getattr(handler, "__self__", None)
+            if owner is not None and hasattr(owner, "id_field"):
+                return owner
         raise AssertionError("captcha route missing")
 
     def test_full_flow(self):
@@ -399,7 +413,8 @@ class DemoFlowTests(unittest.TestCase):
         _s, _h, page = self.call("GET", "/register")
         fields = self.form_fields(page)
         fields.update(username="frank", password="a strong passphrase",
-                      password_confirm="a strong passphrase", captcha_answer="WRONG")
+                      password_confirm="a strong passphrase")
+        self.wrong_answer(fields)
         status, _h, page = self.call("POST", "/register", fields)
         self.assertEqual(status, 400)
         self.assertIn("did not match", page)
@@ -407,6 +422,107 @@ class DemoFlowTests(unittest.TestCase):
     def test_404_and_405(self):
         self.assertEqual(self.call("GET", "/nope")[0], 404)
         self.assertEqual(self.call("POST", "/")[0], 405)
+
+
+
+
+class NoIdentifyingStringsTests(DemoFlowTests):
+    """Nothing a visitor receives may name the software."""
+
+    def test_pages_headers_and_errors_are_anonymous(self):
+        for method, path in (("GET", "/"), ("GET", "/login"), ("GET", "/register"),
+                             ("GET", "/no-such-page"), ("GET", "/static/style.css"),
+                             ("POST", "/login"), ("HEAD", "/")):
+            status, headers, body = self.call(method, path)
+            blob = (body + " ".join("%s: %s" % kv for kv in headers.items())).lower()
+            for word in ("onionlab", "python", "wsgi", "server:"):
+                self.assertNotIn(word, blob, "%s %s exposes %r" % (method, path, word))
+
+
+
+
+class OpenCircleCaptchaTests(unittest.TestCase):
+    def setUp(self):
+        from onionlab_app.captcha.circle import OpenCircleCaptcha
+        self.dir = tempfile.TemporaryDirectory()
+        self.c = OpenCircleCaptcha({}, self.dir.name)
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def _issue(self):
+        html = str(self.c.challenge())
+        cid = html.split('name="%s" value="' % self.c.id_field)[1].split('"')[0]
+        return cid, self.c._pending[cid][1]
+
+    def _form(self, cid, x, y):
+        return {self.c.id_field: cid, self.c.click_field + ".x": str(x),
+                self.c.click_field + ".y": str(y)}
+
+    def test_click_on_open_shape_passes_once(self):
+        cid, (cx, cy, r) = self._issue()
+        form = self._form(cid, cx + r, cy)
+        self.assertTrue(self.c.verify(dict(form)))
+        self.assertFalse(self.c.verify(dict(form)))          # single use
+
+    def test_misses_and_garbage_fail(self):
+        import random
+        from onionlab_app.captcha import circle
+        for click in (("abc", "1"), ("", ""), ("-5", "10"), ("99999", "1")):
+            cid, _t = self._issue()
+            self.assertFalse(self.c.verify(self._form(cid, *click)))
+        cid, _t = self._issue()
+        other = circle.layout(random.Random(self.c._pending[cid][0]), self.c.style)[1]
+        self.assertFalse(self.c.verify(self._form(cid, other[0], other[1])))
+
+    def test_picture_is_stable_and_matches_answer(self):
+        import random
+        from onionlab_app.captcha import circle
+        png1, t1 = circle.render(random.Random(7), self.c.style)
+        png2, _t2 = circle.render(random.Random(7), self.c.style)
+        self.assertEqual(png1, png2)
+        self.assertTrue(png1.startswith(b"\x89PNG"))
+        self.assertEqual(t1, circle.layout(random.Random(7), self.c.style)[0][:3])
+
+    def test_each_install_looks_different_and_names_are_stable(self):
+        from onionlab_app.captcha.circle import OpenCircleCaptcha
+        again = OpenCircleCaptcha({}, self.dir.name)             # same install
+        self.assertEqual((again.route, again.id_field, again.style.width),
+                         (self.c.route, self.c.id_field, self.c.style.width))
+        looks = set()
+        for _ in range(6):
+            with tempfile.TemporaryDirectory() as other:
+                o = OpenCircleCaptcha({}, other)
+                looks.add((o.route, o.id_field, o.click_field, tuple(o.style.shapes),
+                           o.style.colors, o.style.background, o.style.width))
+        self.assertEqual(len(looks), 6)
+        self.assertNotIn("captcha", self.c.route + self.c.id_field + self.c.click_field)
+
+    def test_explicit_options_and_background_image(self):
+        import random
+        from onionlab_app.captcha import circle
+        bg = bytearray()
+        for y in range(10):
+            bg += bytes([100, 150, 200]) * 10
+        path = os.path.join(self.dir.name, "bg.png")
+        with open(path, "wb") as fh:
+            fh.write(circle.png_encode(10, 10, bg))
+        c = circle.OpenCircleCaptcha({"shapes": "square,triangle", "colors": "gray",
+                                      "background": "image", "background_image": path,
+                                      "background_opacity": "0.5", "size": "300x200",
+                                      "clutter": "low", "prompt": "Click it"}, self.dir.name)
+        self.assertEqual((c.style.width, c.style.height), (300, 200))
+        kinds = {s[3] for s in circle.layout(random.Random(1), c.style)}
+        self.assertTrue(kinds <= {"square", "triangle"})
+        png, _t = circle.render(random.Random(1), c.style)
+        w, h, _px = circle.png_decode(png)
+        self.assertEqual((w, h), (300, 200))
+        self.assertIn("Click it", str(c.challenge()))
+        from onionlab_app.config import ConfigError
+        for bad in ({"shapes": "star"}, {"colors": "neon"}, {"size": "10x10"},
+                    {"background_opacity": "2"}, {"background": "image"}):
+            with self.assertRaises(ConfigError):
+                circle.OpenCircleCaptcha(bad, self.dir.name)
 
 
 if __name__ == "__main__":

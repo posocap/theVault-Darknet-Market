@@ -189,7 +189,7 @@ def interactive() -> int:
         ("static", "your own static website (files in site/static/)"),
         ("custom", "your own Python/WSGI app (scaffolds site/my_site.py)"),
     ])
-    text = set_value(text, "app", "title", ask("Site title", "onionlab"))
+    text = set_value(text, "app", "title", ask("Site title", "Welcome"))
     if site == 1:
         text = set_value(text, "app", "site", "demo")
     elif site == 2:
@@ -201,13 +201,15 @@ def interactive() -> int:
 
     if site != 2:
         captcha = choose("\nCaptcha on registration and sign-in?", [
-            ("simple", "built-in image captcha (no JavaScript)"),
+            ("circle", "click the open circle (no JavaScript)"),
+            ("simple", "type the characters in an image (no JavaScript)"),
             ("custom", "your own (scaffolds site/my_captcha.py)"),
             ("none", "no captcha (not recommended: invites automated abuse)"),
         ])
         text = set_value(text, "captcha", "provider",
-                         {1: "simple", 2: "my_captcha:MyCaptcha", 3: "none"}[captcha])
-        if captcha == 2:
+                         {1: "circle", 2: "simple", 3: "my_captcha:MyCaptcha",
+                          4: "none"}[captcha])
+        if captcha == 3:
             scaffold("my_captcha.py")
         auth = choose("\nUser accounts?", [
             ("sqlite", "built-in: SQLite database, scrypt passwords, no e-mail"),
@@ -252,7 +254,7 @@ def interactive() -> int:
     if yes("Build a bundle now?", True):
         target = ask("Server distribution and version (e.g. debian:13, ubuntu:24.04, "
                      "fedora:43, rocky:9)", "debian:13")
-        arch = "arm64" if choose("Server CPU", ["x86-64 (most VPS)", "ARM64"], 1) == 2 \
+        arch = "arm64" if choose("Server CPU", [("x86-64", "most VPS"), ("arm64", "ARM servers")], 1) == 2 \
             else "amd64"
         import bundle
         try:

@@ -10,7 +10,11 @@ Type=@TOR_SERVICE_TYPE@
 User=onionlab-tor
 Group=onionlab-tor
 ExecStartPre=@TOR@ --defaults-torrc /dev/null -f /etc/onionlab/torrc --verify-config --hush
+# Every start and reload: tor must accept every client authorization file as
+# it is on disk, or it does not (re)load them (never fails open).
+ExecStartPre=@PYTHON@ -I -B -c "import sys; sys.path.insert(0, '/usr/local/lib/onionlab'); from onionlab_admin.tor import main_verify; main_verify()" @TOR@
 ExecStart=@TOR@ --defaults-torrc /dev/null -f /etc/onionlab/torrc --RunAsDaemon 0
+ExecReload=@PYTHON@ -I -B -c "import sys; sys.path.insert(0, '/usr/local/lib/onionlab'); from onionlab_admin.tor import main_verify; main_verify()" @TOR@
 ExecReload=/bin/kill -HUP $MAINPID
 KillSignal=SIGINT
 TimeoutStartSec=120

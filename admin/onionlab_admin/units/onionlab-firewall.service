@@ -9,6 +9,7 @@ Wants=network-pre.target
 Conflicts=shutdown.target
 
 [Service]
+LimitCORE=0
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=@NFT@ -f /etc/onionlab/firewall.nft

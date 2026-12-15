@@ -2,93 +2,168 @@
 
 The onion service's tor instance has no SOCKS port (mixing client traffic
 into an onion-service instance helps traffic-correlation attacks), so updates
-use a second tor process: its own data directory (persistent, so its guards
-and consensus are kept between runs, which avoids fingerprintable fresh
-bootstraps), the same bridges as the service, SOCKS and HTTP-tunnel ports on
-loopback only, run as the unprivileged tor user, and stopped afterwards.
-If it cannot bootstrap, the update is skipped: there is no direct fallback.
+use a second tor process, kept apart from the service:
+
+* its own system account and directory (UPDATE_USER, UPDATE_DIR): it cannot
+  read the onion service's keys, and the service's tor cannot read its state;
+* its configuration (including bridge lines) in a 0600 file, never on a
+  command line where other local users could read it;
+* on systemd it runs as a separate transient unit, so the update service
+  itself can be confined to localhost (IPAddressDeny=any): a package tool
+  that ignored the proxy settings would fail instead of connecting directly;
+* tor picks its own loopback ports (no race), which are read back over a
+  private control socket; an nftables rule lets only root and apt's
+  download user connect to them (the web app or other users cannot);
+* persistent data (guards, consensus) between runs, so it does not
+  bootstrap from scratch every day;
+* if it cannot bootstrap, or the restriction cannot be put in place, the
+  update is skipped: there is never a direct fallback.
 """
 
 from __future__ import annotations
 
 import contextlib
 import os
-import queue
-import socket
+import pwd
 import subprocess
-import threading
 import time
 
-from .common import TOR_DATA_DIR, TOR_USER, Fatal, ensure_dir, info
 from . import bridges as bridgelib
+from .common import (UPDATE_DIR, UPDATE_USER, Fatal, ensure_dir, info, run, which,
+                     write_file)
+from .torctl import ControlError, TorControl
 
-UPDATE_DATA_DIR = TOR_DATA_DIR + "/update-client"
+DATA_DIR = UPDATE_DIR + "/data"
+TORRC = UPDATE_DIR + "/torrc"
+CONTROL = UPDATE_DIR + "/control"
+UNIT = "onionlab-update-tor"
+GUARD_TABLE = "onionlab_update_guard"
 BOOTSTRAP_TIMEOUT = 600
 
 
-def _free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
-def command(tor_bin: str, socks: int, http: int, bridge_lines: list) -> list:
-    cmd = [tor_bin, "--defaults-torrc", "/dev/null", "--ignore-missing-torrc",
-           "-f", "/nonexistent", "--DataDirectory", UPDATE_DATA_DIR,
-           "--SocksPort", "127.0.0.1:%d" % socks, "--HTTPTunnelPort", "127.0.0.1:%d" % http,
-           "--ControlPort", "0", "--ClientOnly", "1", "--AvoidDiskWrites", "1",
-           "--SafeLogging", "1", "--Log", "notice stdout", "--RunAsDaemon", "0"]
+def torrc_text(bridge_lines: list) -> str:
+    lines = ["# Update-only tor client (written by onionlab; do not edit)",
+             "DataDirectory " + DATA_DIR,
+             "SocksPort 127.0.0.1:auto",
+             "HTTPTunnelPort 127.0.0.1:auto",
+             "ControlPort 0",
+             "ControlSocket " + CONTROL,
+             "CookieAuthentication 1",
+             "ClientOnly 1",
+             "AvoidDiskWrites 1",
+             "SafeLogging 1",
+             "Log notice stdout",
+             "RunAsDaemon 0"]
     if bridge_lines:
-        binary, supported = bridgelib.pt_binary()
-        if binary:
-            cmd += ["--UseBridges", "1", "--ClientTransportPlugin",
-                    "%s exec %s" % (",".join(supported), binary)]
-            for line in bridge_lines:
-                cmd += ["--Bridge", line]
-    return cmd
+        if not bridgelib.pt_binary()[0]:
+            # Never fall back to a direct (bridge-less) connection.
+            raise Fatal("bridges are configured but no pluggable-transport client (lyrebird or "
+                        "obfs4proxy) is installed; not updating")
+        lines += bridgelib.torrc_lines(bridge_lines)
+    return "\n".join(lines) + "\n"
+
+
+def _allowed_uids() -> list:
+    uids = [0]
+    try:
+        uids.append(pwd.getpwnam("_apt").pw_uid)   # apt's download methods
+    except KeyError:
+        pass
+    return uids
+
+
+def guard_ports(ports: list) -> None:
+    """Only root (and apt's download user) may use the update proxy."""
+    nft = which("nft")
+    if not nft:
+        raise Fatal("nftables is needed to keep other local users off the update proxy; "
+                    "not updating")
+    uids = ", ".join(str(u) for u in _allowed_uids())
+    rules = ("table inet %s {\n chain out {\n  type filter hook output priority 0; policy accept;\n"
+             "  ip daddr 127.0.0.1 tcp dport { %s } meta skuid != { %s } reject\n }\n}\n"
+             % (GUARD_TABLE, ", ".join(str(p) for p in ports), uids))
+    unguard()
+    if run([nft, "-f", "-"], check=False, input_text=rules).returncode != 0:
+        raise Fatal("could not restrict the update proxy to root; not updating")
+
+
+def unguard() -> None:
+    nft = which("nft")
+    if nft:
+        run([nft, "delete", "table", "inet", GUARD_TABLE], check=False)
+
+
+def _port(value: str) -> int:
+    # GETINFO net/listeners/socks -> "127.0.0.1:41234" (quoted, space-separated)
+    first = value.split()[0].strip('"') if value.split() else ""
+    try:
+        return int(first.rsplit(":", 1)[1])
+    except (IndexError, ValueError):
+        raise Fatal("update tor client did not report its proxy port (%r)" % value)
 
 
 @contextlib.contextmanager
-def tor_proxy(tor_bin: str, bridge_lines: list):
+def tor_proxy(tor_bin: str, bridge_lines: list, systemd: bool = True):
     """Yield (socks_url, http_url) once the client has bootstrapped."""
-    ensure_dir(TOR_DATA_DIR, 0o700, TOR_USER)
-    ensure_dir(UPDATE_DATA_DIR, 0o700, TOR_USER)
-    socks, http = _free_port(), _free_port()
-    proc = subprocess.Popen(command(tor_bin, socks, http, bridge_lines),
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            user=TOR_USER, extra_groups=[], cwd="/", text=True,
-                            env={"PATH": os.environ.get("PATH", "/usr/sbin:/usr/bin")})
-    lines = queue.Queue()
-
-    def pump():   # keeps reading for tor's whole life so its pipe never fills
-        for line in proc.stdout:
-            lines.put(line)
-        lines.put(None)
-
-    threading.Thread(target=pump, daemon=True).start()
+    ensure_dir(UPDATE_DIR, 0o700, UPDATE_USER)
+    ensure_dir(DATA_DIR, 0o700, UPDATE_USER)
+    write_file(TORRC, torrc_text(bridge_lines), 0o600, UPDATE_USER, UPDATE_USER)
+    if os.path.lexists(CONTROL):
+        os.unlink(CONTROL)
+    proc = None
+    if systemd and which("systemd-run"):
+        run(["systemctl", "stop", UNIT + ".service"], check=False)
+        run(["systemctl", "reset-failed", UNIT + ".service"], check=False)
+        run(["systemd-run", "--quiet", "--collect", "--unit", UNIT,
+             "-p", "User=" + UPDATE_USER, "-p", "Group=" + UPDATE_USER,
+             "-p", "NoNewPrivileges=yes", "-p", "PrivateTmp=yes", "-p", "ProtectHome=yes",
+             "-p", "ProtectSystem=strict", "-p", "ReadWritePaths=" + UPDATE_DIR,
+             "-p", "LimitCORE=0",
+             tor_bin, "--defaults-torrc", "/dev/null", "-f", TORRC])
+    else:
+        proc = subprocess.Popen([tor_bin, "--defaults-torrc", "/dev/null", "-f", TORRC],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                user=UPDATE_USER, group=UPDATE_USER, extra_groups=[],
+                                cwd="/", env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin"})
     try:
         deadline = time.monotonic() + BOOTSTRAP_TIMEOUT
-        last = ""
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise Fatal("update tor client did not bootstrap within %d s (last: %s)"
-                            % (BOOTSTRAP_TIMEOUT, last))
+        ctl = None
+        while ctl is None:
+            if time.monotonic() > deadline:
+                raise Fatal("update tor client did not start")
+            if proc is not None and proc.poll() is not None:
+                raise Fatal("update tor client exited (exit %s)" % proc.returncode)
             try:
-                line = lines.get(timeout=min(remaining, 5))
-            except queue.Empty:
-                continue
-            if line is None:
-                raise Fatal("update tor client exited: %s" % last)
-            last = line.strip()[-200:]
-            if "Bootstrapped 100%" in line:
-                break
+                ctl = TorControl(CONTROL).__enter__()
+            except (ControlError, OSError):
+                time.sleep(1)
+        try:
+            last = ""
+            while True:
+                progress, summary = ctl.bootstrap_progress()
+                if progress >= 100:
+                    break
+                last = "%d%%: %s" % (progress, summary)
+                if time.monotonic() > deadline:
+                    raise Fatal("update tor client did not bootstrap within %d s (%s)"
+                                % (BOOTSTRAP_TIMEOUT, last))
+                time.sleep(2)
+            socks = _port(ctl.getinfo("net/listeners/socks").get("net/listeners/socks", ""))
+            http = _port(ctl.getinfo("net/listeners/httptunnel")
+                         .get("net/listeners/httptunnel", ""))
+        finally:
+            ctl.__exit__(None, None, None)
+        guard_ports([socks, http])
         info("update tor client ready; package downloads go through Tor")
         yield ("socks5h://127.0.0.1:%d" % socks, "http://127.0.0.1:%d" % http)
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
+        unguard()
+        if proc is not None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        else:
+            run(["systemctl", "stop", UNIT + ".service"], check=False)

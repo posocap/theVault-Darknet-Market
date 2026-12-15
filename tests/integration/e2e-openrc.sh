@@ -26,7 +26,7 @@ mkdir -p /root/.ssh && chmod 700 /root/.ssh
 echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIF8eNLcJ1Wkx3oX9WkxG2tXvYFq2v7n4lE0Yq8j3Jm1Q test@ci" > /root/.ssh/authorized_keys
 
 step "install"
-"$SRC/install.sh" -y -q > /tmp/install.out 2>&1 || { cat /tmp/install.out; fail "install"; }
+"$SRC/install.sh" -y -q --allow-direct --allow-weaker --bridges none > /tmp/install.out 2>&1 || { cat /tmp/install.out; fail "install"; }
 URL=$(grep -m1 '^http://' /tmp/install.out); ADDR=${URL#http://}
 pass "installed: $URL"
 onionlab status || fail "status"
@@ -67,7 +67,7 @@ rc-service onionlab-app status >/dev/null 2>&1 && pass "app healed" || fail "app
 step "uninstall/reinstall keeps identity, purge"
 onionlab uninstall -y >/dev/null
 id onionlab-tor >/dev/null 2>&1 && fail "user left"
-"$SRC/install.sh" -y -q > /tmp/install2.out 2>&1 || { cat /tmp/install2.out; fail "reinstall"; }
+"$SRC/install.sh" -y -q --allow-direct --allow-weaker --bridges none > /tmp/install2.out 2>&1 || { cat /tmp/install2.out; fail "reinstall"; }
 grep -q "^$URL\$" /tmp/install2.out && pass "identity preserved" || fail "identity lost"
 onionlab uninstall -y --purge --remove-packages >/dev/null
 [ ! -e /var/lib/onionlab-tor ] && pass "purged" || fail "not purged"

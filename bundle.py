@@ -107,9 +107,8 @@ if [ "$TORREPO" = 1 ]; then
     [ "$FP" = "$FPR" ] || { echo "Tor Project key fingerprint mismatch: $FP" >&2; exit 1; }
     gpg --batch --dearmor < /tmp/tor.asc > /out/meta/tor-keyring.gpg
     printf 'Types: deb\nURIs: https://deb.torproject.org/torproject.org\nSuites: %s\nComponents: main\nArchitectures: %s\nSigned-By: /usr/share/keyrings/deb.torproject.org-keyring.gpg\n' \
-      "$VERSION_CODENAME" "$ARCH" > /out/meta/tor.sources
+      "$VERSION_CODENAME" "$ARCH" > /etc/apt/sources.list.d/tor.sources
     cp /out/meta/tor-keyring.gpg /usr/share/keyrings/deb.torproject.org-keyring.gpg
-    cp /out/meta/tor.sources /etc/apt/sources.list.d/tor.sources
     $APT update >/dev/null
   else
     echo "note: Tor Project repository has no $VERSION_CODENAME/$ARCH build; using $ID's tor" >&2
@@ -188,14 +187,54 @@ def engine() -> str:
     die("podman or docker is needed to build a bundle")
 
 
+def is_tor_socks(host: str, port: int) -> bool:
+    """Tor's SOCKS port answers an HTTP request with 'Tor is not an HTTP
+    Proxy': a cheap way to know it is Tor and not some other proxy."""
+    try:
+        with socket.create_connection((host, port), timeout=3) as sock:
+            sock.sendall(b"GET / HTTP/1.0\r\n\r\n")
+            return b"Tor is not an HTTP Proxy" in sock.recv(512)
+    except OSError:
+        return False
+
+
 def local_tor_proxy() -> str:
     for port in (9050, 9150):
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=1):
-                return "socks5h://127.0.0.1:%d" % port
-        except OSError:
-            continue
+        if is_tor_socks("127.0.0.1", port):
+            return "socks5h://127.0.0.1:%d" % port
     return ""
+
+
+def default_sign_key() -> str:
+    for name in ("id_ed25519", "id_ecdsa", "id_ed25519_sk", "id_rsa"):
+        path = os.path.expanduser("~/.ssh/" + name)
+        if os.path.exists(path):
+            return path
+    return ""
+
+
+def sign(path: str, key: str) -> None:
+    """ssh-keygen -Y sign: the server accepts the bundle only if this key is
+    one of its administrators' authorized keys. With only key.pub present,
+    ssh-agent does the signing."""
+    if subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-f", key, "-n", "package-bundle",
+                       path]).returncode != 0:
+        die("signing %s with %s failed" % (os.path.basename(path), key))
+
+
+def pull(eng: str, image: str, proxy: str) -> str:
+    """Pull through the proxy too, so the image download is not direct;
+    return the image digest (recorded in the manifest)."""
+    env = dict(os.environ)
+    if proxy:
+        env.update({"HTTPS_PROXY": proxy, "https_proxy": proxy,
+                    "HTTP_PROXY": proxy, "http_proxy": proxy, "NO_PROXY": "", "no_proxy": ""})
+    if subprocess.run([eng, "pull", "-q", image], env=env,
+                      stdout=subprocess.DEVNULL).returncode != 0:
+        die("could not pull %s" % image)
+    out = subprocess.run([eng, "image", "inspect", "--format", "{{.Digest}}", image],
+                         capture_output=True, text=True).stdout.strip()
+    return out
 
 
 def moat(transports: list, proxy: str) -> list:
@@ -229,7 +268,8 @@ def sha256(path: str) -> str:
     return h.hexdigest()
 
 
-def build(target: str, arch: str, proxy: str, decoys: bool, tor_repo: bool, out: str = OUT) -> int:
+def build(target: str, arch: str, proxy: str, decoys: bool, tor_repo: bool, out: str = OUT,
+          sign_key: str = "") -> int:
     try:
         distro, version = target.split(":", 1)
     except ValueError:
@@ -240,6 +280,11 @@ def build(target: str, arch: str, proxy: str, decoys: bool, tor_repo: bool, out:
     family = FAMILY[distro]
     image = IMAGES[distro].format(v=version)
     eng = engine()
+    if not sign_key:
+        die("no SSH key to sign the bundle with (~/.ssh/id_ed25519 etc.); pass --sign-key. "
+            "The server only accepts a bundle signed by a key in its authorized_keys.")
+    if os.path.exists(out) and not os.path.isfile(os.path.join(out, "manifest.json")):
+        die("%s exists and is not a bundle; refusing to replace it" % out)
     rng = secrets.SystemRandom()
     pool = DECOYS[family][:]
     rng.shuffle(pool)
@@ -251,6 +296,7 @@ def build(target: str, arch: str, proxy: str, decoys: bool, tor_repo: bool, out:
     work = tempfile.mkdtemp(prefix="onionlab-bundle-")
     os.chmod(work, 0o755)
     script = DEB_SCRIPT if family == "deb" else RPM_SCRIPT
+    digest = pull(eng, image, proxy)
     cmd = [eng, "run", "--rm", "--platform", "linux/" + arch, "-v", work + ":/out:Z",
            "-e", "PROXY=" + proxy, "-e", "TORREPO=" + ("1" if tor_repo else "0"),
            "-e", "FPR=" + TOR_KEY_FPR,
@@ -279,13 +325,16 @@ def build(target: str, arch: str, proxy: str, decoys: bool, tor_repo: bool, out:
             files[os.path.relpath(path, work)] = sha256(path)
     os_id = {"centos": "centos", "rocky": "rocky", "almalinux": "almalinux"}.get(distro, distro)
     manifest = {"format": 1, "id": os_id, "version": version, "family": family,
+                "image": "%s@%s" % (image, digest),
                 "arch": open(os.path.join(work, "meta", "arch")).read().strip(),
                 "packages": top, "bridges": pool_lines, "files": files}
     with open(os.path.join(work, "manifest.json"), "w") as fh:
         json.dump(manifest, fh, indent=1, sort_keys=True)
     with open(os.path.join(work, "SHA256SUMS"), "w") as fh:
-        for rel, digest in sorted(files.items()):
-            fh.write("%s  %s\n" % (digest, rel))
+        for rel, file_digest in sorted(files.items()):
+            fh.write("%s  %s\n" % (file_digest, rel))
+    sign(os.path.join(work, "manifest.json"), sign_key)
+    sign(os.path.join(work, "SHA256SUMS"), sign_key)
     if os.path.exists(out):
         shutil.rmtree(out)
     shutil.move(work, out)
@@ -310,10 +359,15 @@ def main(argv=None) -> int:
     ap.add_argument("--no-tor-repo", action="store_true",
                     help="Debian/Ubuntu: use the distribution's tor, not deb.torproject.org")
     ap.add_argument("--out", default=OUT, help="output directory (default: ./bundle)")
+    ap.add_argument("--sign-key", default=default_sign_key(),
+                    help="SSH key to sign with; its public key must be in the server's "
+                         "authorized_keys (default: ~/.ssh/id_ed25519, id_ecdsa or id_rsa)")
     args = ap.parse_args(argv)
     proxy = "" if args.direct else (args.proxy if args.proxy is not None else local_tor_proxy())
+    if args.proxy and not args.proxy.startswith("socks5h://"):
+        die("--proxy must be socks5h://HOST:PORT (DNS through the proxy)")
     return build(args.target, args.arch, proxy, not args.no_decoys, not args.no_tor_repo,
-                 os.path.abspath(args.out))
+                 os.path.abspath(args.out), args.sign_key)
 
 
 if __name__ == "__main__":

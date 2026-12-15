@@ -30,10 +30,15 @@ TOR_RUN_DIR = "/run/onionlab-tor"
 CONTROL_SOCKET = TOR_RUN_DIR + "/control"
 COOKIE_PATH = TOR_RUN_DIR + "/control.authcookie"
 APP_DATA_DIR = "/var/lib/onionlab-app"
+APP_RUN_DIR = "/run/onionlab-app"
+APP_SOCKET = APP_RUN_DIR + "/http.sock"   # tor -> app; no TCP listener
+WEB_GROUP = "onionlab-web"                # may connect to APP_SOCKET: tor only
 SSHD_DROPIN = "/etc/ssh/sshd_config.d/10-onionlab-hardening.conf"
 
 TOR_USER = "onionlab-tor"
 APP_USER = "onionlab-app"
+UPDATE_USER = "onionlab-upd"                  # the update-only tor client
+UPDATE_DIR = "/var/lib/onionlab-update"
 
 UNIT_TOR = "onionlab-tor.service"
 UNIT_APP = "onionlab-app.service"

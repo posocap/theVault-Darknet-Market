@@ -356,14 +356,29 @@ class Packages:
         """Configure deb.torproject.org from the key and sources the bundle
         builder verified (fingerprint checked there); nothing is fetched.
         Later updates reach the repository only through Tor."""
-        keyring, sources = self.bundle.meta("tor-keyring.gpg"), self.bundle.meta("tor.sources")
-        if not (os.path.isfile(keyring) and os.path.isfile(sources)):
+        keyring = self.bundle.meta("tor-keyring.gpg")
+        codename = self.d.codename
+        if not os.path.isfile(keyring) or not codename:
             return False
         with open(keyring, "rb") as fh:
-            write_file(TOR_KEYRING, fh.read(), 0o644)
-        with open(sources, encoding="utf-8") as fh:
-            write_file(TOR_SOURCES, "# Added by onionlab (removed by 'onionlab uninstall')\n"
-                       + fh.read(), 0o644)
+            key = fh.read()
+        if which("gpg"):
+            with tempfile.TemporaryDirectory() as home:
+                os.chmod(home, 0o700)
+                listing = subprocess.run(
+                    ["gpg", "--homedir", home, "--batch", "--with-colons", "--show-keys",
+                     "--with-fingerprint", "-"], input=key, capture_output=True).stdout.decode()
+            fprs = [l.split(":")[9] for l in listing.splitlines() if l.startswith("fpr:")]
+            if not fprs or fprs[0] != TOR_KEY_FPR:
+                raise Fatal("the bundle's Tor Project key has the wrong fingerprint; refusing it")
+        arch = run(["dpkg", "--print-architecture"]).stdout.strip()
+        write_file(TOR_KEYRING, key, 0o644)
+        # Written here, never copied from the bundle.
+        write_file(TOR_SOURCES, "\n".join([
+            "# Added by onionlab (removed by 'onionlab uninstall')",
+            "Types: deb", "URIs: %s" % TOR_REPO_URL, "Suites: %s" % codename,
+            "Components: main", "Architectures: %s" % arch, "Signed-By: %s" % TOR_KEYRING,
+            ""]), 0o644)
         self.state["tor_repo"] = True
         self._refreshed = False
         if "deb.torproject.org-keyring" in self.bundle.names:
@@ -380,7 +395,11 @@ class Packages:
 
 
 def _fetch(url: str, limit: int) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": "onionlab-installer"})
+    # Look like apt itself fetching from the repository (what any Tor-repo
+    # user's machine sends), never like onionlab.
+    version = run(["apt-get", "--version"], check=False).stdout.split()
+    apt = version[1] if len(version) > 1 else "2.6.1"
+    req = urllib.request.Request(url, headers={"User-Agent": "Debian APT-HTTP/1.3 (%s)" % apt})
     with urllib.request.urlopen(req, timeout=30) as resp:  # TLS verified by default
         data = resp.read(limit + 1)
     if len(data) > limit:

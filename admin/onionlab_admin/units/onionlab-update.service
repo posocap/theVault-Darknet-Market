@@ -8,3 +8,12 @@ Type=oneshot
 ExecStart=@PYTHON@ -I -B /usr/local/sbin/onionlab update --auto --quiet
 Nice=10
 IOSchedulingClass=idle
+# Package tools may only reach localhost (the update tor client's proxy,
+# which runs as its own unit): nothing can update directly, even a tool
+# that ignored the proxy settings.
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+ProtectHome=read-only
+PrivateTmp=yes
+LimitCORE=0

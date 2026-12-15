@@ -27,6 +27,7 @@ import threading
 import time
 import zlib
 
+from . import install_secret, token
 from ..web import Markup, Response, escape, text_response
 
 # Characters chosen to avoid confusable pairs (0/O, 1/I, 2/Z, 5/S, 8/B).
@@ -113,9 +114,12 @@ def render_png(text: str, rng: random.Random) -> bytes:
 
 
 class SimpleImageCaptcha:
-    ROUTE = "/captcha/"
-
     def __init__(self, options: dict, state_dir: str):
+        # Install-specific URL path and field names (no shared fingerprint).
+        secret = install_secret(state_dir)
+        self.route = "/%s/" % token(secret, "simple-route")
+        self.id_field = token(secret, "simple-id", 6)
+        self.answer_field = token(secret, "simple-answer", 6)
         self.ttl = int(options.get("ttl_seconds", 600))
         self.max_pending = int(options.get("max_pending", 20000))
         self._pending: "collections.OrderedDict[str, tuple]" = collections.OrderedDict()
@@ -139,15 +143,16 @@ class SimpleImageCaptcha:
         return Markup(
             '<div class="captcha">'
             '<img src="%s%s.png" width="%d" height="%d" alt="Type the characters shown">'
-            '<input type="hidden" name="captcha_id" value="%s">'
-            '<label for="captcha_answer">Characters in the image</label>'
-            '<input id="captcha_answer" name="captcha_answer" required maxlength="16" '
+            '<input type="hidden" name="%s" value="%s">'
+            '<label for="%s">Characters in the image</label>'
+            '<input id="%s" name="%s" required maxlength="16" '
             'autocomplete="off" autocapitalize="characters" spellcheck="false">'
-            '</div>' % (self.ROUTE, safe_id, WIDTH, HEIGHT, safe_id))
+            '</div>' % (self.route, safe_id, WIDTH, HEIGHT, self.id_field, safe_id,
+                        self.answer_field, self.answer_field, self.answer_field))
 
     def verify(self, form: dict) -> bool:
-        cid = form.get("captcha_id", "")
-        supplied = form.get("captcha_answer", "").strip().upper().replace(" ", "")
+        cid = form.get(self.id_field, "")
+        supplied = form.get(self.answer_field, "").strip().upper().replace(" ", "")
         with self._lock:
             entry = self._pending.pop(cid, None)  # single use, solved or not
         if entry is None:
@@ -158,7 +163,7 @@ class SimpleImageCaptcha:
         return hmac.compare_digest(supplied.encode(), answer.encode())
 
     def _image(self, req) -> Response:
-        name = req.path[len(self.ROUTE):]
+        name = req.path[len(self.route):]
         if not name.endswith(".png"):
             return text_response("404 Not Found\n", 404)
         with self._lock:
@@ -171,4 +176,4 @@ class SimpleImageCaptcha:
         return Response(render_png(answer, random.Random(seed)), 200, "image/png")
 
     def routes(self) -> dict:
-        return {self.ROUTE: self._image}
+        return {self.route: self._image}

@@ -40,6 +40,7 @@ step "authorized key for root (so SSH hardening can disable passwords)"
 mkdir -p /root/.ssh && chmod 700 /root/.ssh
 echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIF8eNLcJ1Wkx3oX9WkxG2tXvYFq2v7n4lE0Yq8j3Jm1Q test@ci" \
   > /root/.ssh/authorized_keys
+[ -n "${BUNDLE_PUBKEY:-}" ] && echo "$BUNDLE_PUBKEY bundle-signer" >> /root/.ssh/authorized_keys
 command -v ssh-keygen >/dev/null && ssh-keygen -A >/dev/null 2>&1 || true
 
 step "install (non-interactive, quiet)"
@@ -57,17 +58,32 @@ step "hardening properties"
 [ "$(systemctl show -p IPAddressDeny --value onionlab-app)" != "" ] || fail "app IPAddressDeny missing"
 [ "$(stat -c %U /var/lib/onionlab-tor/hs)" = onionlab-tor ] || fail "hs dir owner"
 [ "$(stat -c %a /var/lib/onionlab-tor/hs)" = 700 ] || fail "hs dir mode"
-if ss -Htln 2>/dev/null | awk '{print $4}' | grep -v -E '^(127\.0\.0\.1|\[::1\]):' | grep -q ':8085$'; then
-  fail "app listens publicly"
+# The app has no TCP listener at all: only tor can reach it, via its socket.
+APP_PID=$(systemctl show -p MainPID --value onionlab-app)
+ss -Htlnp 2>/dev/null | grep -q "pid=$APP_PID," && fail "app has a TCP listener"
+[ -S /run/onionlab-app/http.sock ] || fail "app socket missing"
+[ "$(stat -c %a:%G /run/onionlab-app/http.sock)" = 660:onionlab-web ] || fail "app socket permissions"
+id -nG onionlab-tor | grep -qw onionlab-web || fail "tor cannot open the app socket"
+# Another local user cannot connect.
+useradd -M -s /bin/sh e2e-local 2>/dev/null || adduser -D -H e2e-local 2>/dev/null || true
+if su -s /bin/sh e2e-local -c "curl -s --max-time 5 --unix-socket /run/onionlab-app/http.sock http://x/" >/dev/null 2>&1; then
+  fail "a local user reached the app directly"
 fi
+userdel e2e-local 2>/dev/null || deluser e2e-local 2>/dev/null || true
+# Without tor's PROXY line the app refuses; with it, no Server header.
+curl -s --max-time 5 --unix-socket /run/onionlab-app/http.sock http://x/ | grep -q . \
+  && fail "app answered a request without tor's PROXY line"
+curl -s --max-time 5 --haproxy-protocol -D - -o /dev/null --unix-socket /run/onionlab-app/http.sock \
+  http://x/ | grep -qi '^server:' && fail "Server header leaked"
+[ "$(systemctl show -p PrivateNetwork --value onionlab-app)" = yes ] || echo "  (PrivateNetwork relaxed in this container)"
+nft list chain inet onionlab output 2>/dev/null | grep -q "meta skuid" || fail "no outbound rule for the app user"
 nft list table inet onionlab >/dev/null 2>&1 && pass "firewall table loaded" || fail "firewall missing"
 if command -v sshd >/dev/null; then
   sshd -T 2>/dev/null | grep -qi '^authenticationmethods publickey$' || fail "sshd accepts non-key logins"
   sshd -T 2>/dev/null | grep -qi '^passwordauthentication no' && pass "ssh passwords disabled" \
     || fail "ssh hardening not effective"
 fi
-curl -s -D - -o /dev/null http://127.0.0.1:8085/ | grep -qi '^server:' && fail "Server header leaked"
-pass "no Server header; app loopback-only"
+pass "app reachable only by tor (Unix socket), no Server header, no outbound IP"
 
 step "distribution's own tor service stays off"
 # Debian's tor-generator links tor@default under tor.service.wants (shown as
@@ -191,6 +207,14 @@ command -v tor >/dev/null 2>&1 && fail "tor package not removed"
 for f in /etc/sysctl.d/90-onionlab.conf /etc/systemd/coredump.conf.d/50-onionlab.conf \
          /etc/systemd/journald.conf.d/50-onionlab.conf; do
   [ -e "$f" ] && fail "$f left behind by uninstall"
+done
+for t in apt-daily.timer apt-daily-upgrade.timer dnf-makecache.timer; do
+  if systemctl cat "$t" >/dev/null 2>&1; then
+    case "$(systemctl is-enabled "$t" 2>/dev/null)" in
+      enabled|static|alias) ;;
+      *) fail "$t was not re-enabled by uninstall" ;;
+    esac
+  fi
 done
 pass "purged"
 printf '\nALL TESTS PASSED\n'
