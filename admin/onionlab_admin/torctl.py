@@ -197,8 +197,28 @@ class TorControl:
             if self.sock is not None:
                 try:
                     self.command("SETEVENTS")
-                except ControlError:
+                except (ControlError, OSError):   # tor already closed the connection
                     pass
+
+
+def wait_published(address: str, deadline: float, progress=None) -> bool:
+    """Wait until ``address`` is uploaded, surviving tor restarts (watchdog,
+    systemd Restart=) in the meantime: reconnect and keep waiting. If the
+    upload event fell into a reconnect gap, a descriptor tor holds at the
+    deadline counts as published."""
+    last = None
+    while time.monotonic() < deadline:
+        try:
+            with TorControl() as ctl:
+                if ctl.wait_for_upload(address, deadline, progress):
+                    return True
+                return ctl.has_descriptor(address)
+        except (ControlError, OSError) as exc:
+            last = exc
+            time.sleep(2)
+    if last is not None:
+        raise ControlError(str(last))
+    return False
 
 
 def connect_or_fatal() -> TorControl:

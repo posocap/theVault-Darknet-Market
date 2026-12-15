@@ -29,7 +29,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-port", action="append", metavar="PORT[/udp]",
                    help="keep an extra inbound port open in the firewall (repeatable)")
     p.add_argument("--no-firewall", action="store_true", help="do not manage a host firewall")
-    p.add_argument("--no-ssh-hardening", action="store_true", help="leave sshd configuration alone")
     p.add_argument("--no-auto-updates", action="store_true", help="no daily tor/security updates")
     p.add_argument("--no-tor-repo", action="store_true",
                    help="Debian/Ubuntu: use the distribution's tor, not deb.torproject.org")

@@ -17,7 +17,7 @@ from .common import (APP_DATA_DIR, CLI_PATH, CONFIG_PATH, ETC_DIR, LIB_DIR, LOG_
 from .install import local_http_check
 from .packages import Packages
 from .settings import Settings
-from .torctl import ControlError, TorControl
+from .torctl import ControlError, TorControl, wait_published
 
 TOR_RESTART_COOLDOWN = 30 * 60      # never restart tor more often than this
 STUCK_GRACE = 20 * 60               # tolerate "not bootstrapped / no descriptor" this long
@@ -387,8 +387,7 @@ def identity_cmd(args) -> int:
     services.start(tor_unit)
     deadline = time.monotonic() + 600
     try:
-        with TorControl() as ctl:
-            published = ctl.wait_for_upload(new["address"], deadline)
+        published = wait_published(new["address"], deadline)
     except ControlError as exc:
         raise Fatal("tor did not come back after the identity change: %s" % exc)
     if not published:
@@ -477,6 +476,8 @@ def uninstall(args) -> int:
             remove_path(path)
     host.remove_firewall()
     host.unharden_sshd(services)
+    from . import hardening
+    hardening.remove(services, state)
     info("services, firewall and SSH drop-in removed")
 
     # The distro's own tor service was auto-enabled when onionlab installed the

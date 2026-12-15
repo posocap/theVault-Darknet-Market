@@ -14,6 +14,8 @@ StateDirectory=onionlab-app
 StateDirectoryMode=0700
 UMask=0077
 LimitNOFILE=4096
+# No core dumps: they would put keys and secrets on disk.
+LimitCORE=0
 TasksMax=512
 MemoryMax=512M
 

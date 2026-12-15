@@ -6,6 +6,8 @@ description="onionlab web application"
 command="@PYTHON@"
 command_args="-I -B /usr/local/lib/onionlab/onionlab-app --config /etc/onionlab/onionlab.ini --site-dir /usr/local/lib/onionlab/site --state-dir /var/lib/onionlab-app"
 command_user="onionlab-app:onionlab-app"
+# No core dumps: they would put keys and secrets on disk.
+rc_ulimit="-c 0"
 supervisor="supervise-daemon"
 respawn_delay=3
 respawn_max=0

@@ -18,6 +18,8 @@ TimeoutStopSec=30
 Restart=on-failure
 RestartSec=5s
 LimitNOFILE=16384
+# No core dumps: they would put keys and secrets on disk.
+LimitCORE=0
 StateDirectory=onionlab-tor
 StateDirectoryMode=0700
 RuntimeDirectory=onionlab-tor

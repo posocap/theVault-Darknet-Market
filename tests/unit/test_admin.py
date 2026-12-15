@@ -370,3 +370,25 @@ class OfflineBundleTest(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--ControlPort") + 1], "0")
         self.assertIn("--UseBridges", cmd)
         self.assertEqual(cmd[cmd.index("--Bridge") + 1], "obfs4 1.2.3.4:5 X cert=y")
+
+
+class HardeningTest(unittest.TestCase):
+    def test_sysctl_set_is_sane(self):
+        from onionlab_admin import hardening
+        s = hardening.SYSCTL
+        self.assertEqual(s["net.ipv4.tcp_timestamps"], "0")
+        self.assertEqual(s["kernel.kptr_restrict"], "2")
+        self.assertEqual(s["fs.suid_dumpable"], "0")
+        self.assertIn(s["net.ipv4.conf.all.rp_filter"], ("1", "2"))
+        for key in s:
+            self.assertRegex(key, r"^[a-z0-9_.]+$")
+
+    def test_units_forbid_core_dumps(self):
+        import os
+        units = os.path.join(os.path.dirname(__file__), "..", "..", "admin", "onionlab_admin", "units")
+        for name in ("onionlab-tor.service", "onionlab-app.service"):
+            with open(os.path.join(units, name)) as fh:
+                self.assertIn("LimitCORE=0", fh.read())
+        for name in ("onionlab-tor.openrc", "onionlab-app.openrc"):
+            with open(os.path.join(units, name)) as fh:
+                self.assertIn('rc_ulimit="-c 0"', fh.read())

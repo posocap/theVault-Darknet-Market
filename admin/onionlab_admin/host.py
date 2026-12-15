@@ -222,8 +222,8 @@ def pq_kex_supported() -> list:
 
 
 def harden_sshd(services: Services, state: dict) -> None:
-    """Install a validated sshd drop-in. Password logins are only disabled
-    when an administrator demonstrably has key access (no lockouts)."""
+    """Install a validated sshd drop-in: key-only logins, always. preflight()
+    has already refused to install unless an administrator has a key."""
     binary = sshd_binary()
     if not binary:
         info("sshd not installed; skipping SSH hardening")
@@ -236,17 +236,21 @@ def harden_sshd(services: Services, state: dict) -> None:
     except OSError:
         includes_dropins = False
     if not includes_dropins:
-        warn("%s does not include sshd_config.d/*.conf; skipping SSH hardening "
-             "(add 'Include /etc/ssh/sshd_config.d/*.conf' at the top to enable it)" % main_cfg)
-        return
+        raise Fatal("%s does not include sshd_config.d/*.conf, so onionlab cannot enforce "
+                    "key-only SSH: add 'Include /etc/ssh/sshd_config.d/*.conf' at its top and "
+                    "re-run" % main_cfg)
     conf = sshd_effective()
     keyed = admins_with_keys(conf)
+    if not keyed:
+        raise Fatal("no administrator has an authorized SSH key; onionlab never allows "
+                    "password logins")
+    # AuthenticationMethods publickey: even if another file turns passwords
+    # back on, sshd accepts nothing but a key.
     lines = ["# Managed by onionlab; removed by 'onionlab uninstall'.",
-             "PermitEmptyPasswords no", "X11Forwarding no", "MaxAuthTries 4",
-             "LoginGraceTime 30"]
-    if keyed:
-        lines += ["PasswordAuthentication no", "KbdInteractiveAuthentication no",
-                  "PermitRootLogin prohibit-password"]
+             "AuthenticationMethods publickey", "PubkeyAuthentication yes",
+             "PasswordAuthentication no", "KbdInteractiveAuthentication no",
+             "PermitEmptyPasswords no", "PermitRootLogin prohibit-password",
+             "X11Forwarding no", "MaxAuthTries 4", "LoginGraceTime 30"]
     pq = pq_kex_supported()
     # '^' moves these to the front of sshd's default list: PQ is preferred,
     # classical exchanges remain for old clients (no lockouts).
@@ -270,15 +274,12 @@ def harden_sshd(services: Services, state: dict) -> None:
     state["sshd_dropin"] = True
     _reload_sshd(services)
     effective = sshd_effective()
-    if keyed:
-        if effective.get("passwordauthentication", ["?"])[0] != "no":
-            warn("SSH password login is still enabled by an earlier sshd configuration "
-                 "file (sshd uses the first value it reads); check /etc/ssh/sshd_config.d/")
-        else:
-            ok("SSH hardened: key-only login (keys found for: %s)" % ", ".join(keyed))
-    else:
-        warn("SSH: no administrator has an authorized key, so password login was left ON "
-             "to avoid locking you out. Add a key to ~/.ssh/authorized_keys and re-run install.sh.")
+    methods = effective.get("authenticationmethods", ["?"])[0]
+    if methods != "publickey" or effective.get("passwordauthentication", ["?"])[0] != "no":
+        raise Fatal("sshd still allows non-key logins (an earlier file in "
+                    "/etc/ssh/sshd_config.d/ wins: sshd uses the first value it reads); remove "
+                    "that setting and re-run")
+    ok("SSH: key-only login enforced (keys found for: %s)" % ", ".join(keyed))
 
 
 def unharden_sshd(services: Services) -> None:

@@ -97,6 +97,13 @@ Bridges that stall tor's bootstrap are dropped and replaced automatically
 bundle, `auto` uses the bundle's spare bridges and the server never contacts
 bridges.torproject.org.
 
+## Kernel and log hardening
+
+`[host] kernel_hardening = yes` applies hardened kernel settings (including
+TCP timestamps off, which would otherwise expose uptime and clock skew) and
+disables crash dumps, which could write the onion key to disk.
+`volatile_logs = yes` keeps system logs in memory only, for at most 2 days.
+
 ## Updates through Tor
 
 `[host] updates_via_tor = yes` (default): the daily update starts a separate,
@@ -113,7 +120,7 @@ would fetch directly; `onionlab uninstall` turns them back on.
 | DoS | intro-point rate limits, proof-of-work defense (tor ≥ 0.4.8), per-circuit stream limits, per-circuit HTTP rate limits, bounded connections, slowloris deadlines | `[tor]`, `[app]` in onionlab.ini |
 | app | runs as `onionlab-app` on 127.0.0.1 only, systemd sandbox that **blocks all non-loopback network access** | — |
 | firewall | nftables table `inet onionlab`: inbound default-deny, SSH stays open (configured ports and your current session's port are detected). Refuses to run if other public services would be cut off. | `--no-firewall`, `--allow-port` |
-| SSH | drop-in disabling password logins **only if** an admin account has an authorized key (never locks you out); validated with `sshd -t` | `--no-ssh-hardening` |
+| SSH | key-only logins, always (`AuthenticationMethods publickey`; passwords and keyboard-interactive off); the installer refuses to run until an admin has an authorized key; validated with `sshd -t`; post-quantum key exchange preferred | — |
 | updates | daily: tor upgrade + the distribution's security updates; tor restarted when upgraded | `--no-auto-updates` |
 | time | enables chrony if no time sync runs (tor needs a correct clock) | `--no-time-sync` |
 | relay check | refuses to install on a host running a public Tor relay | `--allow-relay-host` |

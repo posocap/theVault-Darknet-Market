@@ -11,8 +11,9 @@ from .common import Fatal
 DEFAULTS = {
     "app": {"port": "8085", "proxy_protocol": "yes"},
     "tor": {"pow": "auto", "max_streams": "32", "bridges": "none", "bridge_lines": ""},
-    "host": {"firewall": "yes", "allow_ports": "", "ssh_hardening": "yes",
-             "auto_updates": "yes", "updates_via_tor": "yes", "time_sync": "yes", "tor_repo": "yes",
+    "host": {"firewall": "yes", "allow_ports": "",
+             "auto_updates": "yes", "updates_via_tor": "yes", "kernel_hardening": "yes",
+             "volatile_logs": "yes", "time_sync": "yes", "tor_repo": "yes",
              "allow_relay_host": "no"},
 }
 
@@ -56,10 +57,15 @@ class Settings:
         from .host import parse_port_spec
         self.app_port
         self.max_streams
-        for key in ("firewall", "ssh_hardening", "auto_updates", "updates_via_tor", "time_sync", "tor_repo",
+        for key in ("firewall", "auto_updates", "updates_via_tor", "kernel_hardening",
+                    "volatile_logs", "time_sync", "tor_repo",
                     "allow_relay_host"):
             self._bool("host", key)
         self._bool("app", "proxy_protocol")
+        if self.parser.has_option("host", "ssh_hardening") and \
+                self.parser.get("host", "ssh_hardening").strip().lower() in ("no", "false", "0", "off"):
+            raise Fatal("[host] ssh_hardening = no is no longer supported: onionlab always enforces "
+                        "key-only SSH logins. Remove that line from onionlab.ini.")
         if self.parser.get("tor", "pow").lower() not in ("auto", "yes", "no"):
             raise Fatal("[tor] pow must be auto, yes or no")
         if self.bridges_mode not in ("none", "auto", "manual"):

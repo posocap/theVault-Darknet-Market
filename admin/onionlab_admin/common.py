@@ -21,7 +21,7 @@ NFT_PATH = ETC_DIR + "/firewall.nft"
 STATE_DIR = "/var/lib/onionlab"              # root-only admin state
 STATE_PATH = STATE_DIR + "/state.json"
 WATCHDOG_STATE_PATH = STATE_DIR + "/watchdog.json"
-LOG_DIR = "/var/log/onionlab"
+LOG_DIR = "/run/onionlab-log"                # RAM only: gone at reboot
 LOG_PATH = LOG_DIR + "/admin.log"
 TOR_DATA_DIR = "/var/lib/onionlab-tor"
 HS_DIR = TOR_DATA_DIR + "/hs"
@@ -62,11 +62,25 @@ class Output:
 
     @classmethod
     def _log_file(cls, level: str, msg: str) -> None:
-        if os.geteuid() != 0 or not os.path.isdir(LOG_DIR):
+        if os.geteuid() != 0:
             return
+        if not os.path.isdir(LOG_DIR):
+            # /run is a tmpfs: this log never reaches the disk and is gone
+            # after a reboot (no persistent record of admin activity).
+            try:
+                os.mkdir(LOG_DIR, 0o700)
+            except OSError:
+                return
         stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         try:
-            fd = os.open(LOG_PATH, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            fd = os.open(LOG_PATH, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            if os.fstat(fd).st_size > 1 << 20:
+                # Keep only recent history (last 256 KiB, whole lines).
+                os.lseek(fd, -(256 << 10), os.SEEK_END)
+                tail = os.read(fd, 256 << 10)
+                tail = tail[tail.find(b"\n") + 1:]
+                os.ftruncate(fd, 0)
+                os.write(fd, tail)
             with os.fdopen(fd, "a", encoding="utf-8") as fh:
                 fh.write("%s %s %s\n" % (stamp, level, msg))
         except OSError:

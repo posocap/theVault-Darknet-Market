@@ -9,7 +9,7 @@ import sys
 import time
 import urllib.request
 
-from . import __version__, bridges, host, identity, offline, tor
+from . import __version__, bridges, hardening, host, identity, offline, tor
 from .common import (APP_DATA_DIR, APP_USER, CLI_PATH, CONFIG_PATH, ETC_DIR, LIB_DIR, LOG_DIR,
                      PACKAGE_DIR, STATE_DIR, TOR_USER, TORRC_PATH, UNIT_APP, UNIT_FIREWALL,
                      UNIT_TOR, TIMER_UPDATE, TIMER_WATCHDOG, OPENRC_PERIODIC, Distro, Fatal,
@@ -301,6 +301,14 @@ def preflight(settings: Settings, services: Services, state: dict) -> set:
                     "  Remove it first, then re-run this installer:\n"
                     "    git show fb5d578:uninstall.sh > /tmp/uninstall-0.1.sh\n"
                     "    sudo bash /tmp/uninstall-0.1.sh --purge")
+    if host.sshd_binary():
+        # onionlab never leaves password logins on, so refuse before changing
+        # anything unless someone can log in with a key afterwards.
+        keyed = host.admins_with_keys(host.sshd_effective())
+        if not keyed:
+            raise Fatal("no administrator (root or a sudo/wheel user) has an authorized SSH key.\n"
+                        "  onionlab turns SSH password logins off, so add your public key first:\n"
+                        "    ssh-copy-id root@this-server      (from your computer), then re-run")
 
     signals = host.relay_signals()
     if signals and not settings.host("allow_relay_host"):
@@ -345,8 +353,7 @@ def summary_lines(settings: Settings, services: Services) -> list:
     if settings.host("firewall"):
         lines.append("firewall: block all inbound traffic except SSH%s"
                      % (" and " + ", ".join(settings.allow_ports_raw) if settings.allow_ports_raw else ""))
-    if settings.host("ssh_hardening"):
-        lines.append("SSH: disable password logins IF an admin account has an authorized key")
+    lines.append("SSH: key-only logins (passwords and keyboard-interactive off)")
     if settings.host("auto_updates"):
         lines.append("daily automatic tor + security updates")
     if settings.host("time_sync"):
@@ -534,11 +541,8 @@ def install(args) -> int:
             services.disable(TIMER_UPDATE)
     else:
         _ensure_openrc_cron(services)
-    if settings.host("ssh_hardening"):
-        host.harden_sshd(services, state)
-    else:
-        host.unharden_sshd(services)
-        state.pop("sshd_dropin", None)
+    hardening.apply(settings, services, state)
+    host.harden_sshd(services, state)
 
     state.update({"install_complete": True, "version": __version__,
                   "init": services.kind, "family": distro.family})
@@ -553,7 +557,7 @@ def _apply_cli_overrides(settings: Settings, args) -> None:
     if args.allow_port:
         merged = settings.allow_ports_raw + list(args.allow_port)
         settings.set("host", "allow_ports", " ".join(dict.fromkeys(merged)))
-    for flag, key in (("no_firewall", "firewall"), ("no_ssh_hardening", "ssh_hardening"),
+    for flag, key in (("no_firewall", "firewall"),
                       ("no_auto_updates", "auto_updates"), ("no_tor_repo", "tor_repo"),
                       ("no_time_sync", "time_sync")):
         if getattr(args, flag):

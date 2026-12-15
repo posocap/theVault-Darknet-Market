@@ -222,8 +222,7 @@ def interactive() -> int:
     text = set_value(text, "host", "firewall", "yes" if yes("  Inbound default-deny firewall?") else "no")
     ports = ask("  Extra inbound ports to keep open besides SSH (e.g. '443 51820/udp', blank = none)", "")
     text = set_value(text, "host", "allow_ports", ports)
-    text = set_value(text, "host", "ssh_hardening",
-                     "yes" if yes("  Disable SSH passwords when an admin has a key?") else "no")
+    print("  SSH: always key-only. Put your public key on the server first (ssh-copy-id).")
     text = set_value(text, "host", "auto_updates",
                      "yes" if yes("  Daily automatic tor + security updates?") else "no")
     bridges = choose("\nHide that the server uses Tor from its hosting network (bridges)?", [

@@ -62,6 +62,7 @@ if ss -Htln 2>/dev/null | awk '{print $4}' | grep -v -E '^(127\.0\.0\.1|\[::1\])
 fi
 nft list table inet onionlab >/dev/null 2>&1 && pass "firewall table loaded" || fail "firewall missing"
 if command -v sshd >/dev/null; then
+  sshd -T 2>/dev/null | grep -qi '^authenticationmethods publickey$' || fail "sshd accepts non-key logins"
   sshd -T 2>/dev/null | grep -qi '^passwordauthentication no' && pass "ssh passwords disabled" \
     || fail "ssh hardening not effective"
 fi
@@ -77,14 +78,24 @@ done
 [ "$(systemctl is-enabled tor.service 2>/dev/null)" = enabled ] && fail "tor.service enabled at boot"
 pass "no default client tor running"
 
+step "kernel, crash-dump and log hardening"
+[ -f /etc/sysctl.d/90-onionlab.conf ] || fail "sysctl drop-in missing"
+[ "$(cat /proc/sys/net/ipv4/tcp_timestamps)" = 0 ] || fail "TCP timestamps still on"
+grep -q '^Storage=none' /etc/systemd/coredump.conf.d/50-onionlab.conf || fail "coredump storage not off"
+for u in onionlab-tor onionlab-app; do
+  [ "$(systemctl show -p LimitCORE --value $u)" = 0 ] || fail "$u may dump core"
+done
+grep -q '^Storage=volatile' /etc/systemd/journald.conf.d/50-onionlab.conf || fail "journal not volatile"
+pass "no core dumps; TCP timestamps off; logs in memory only"
+
 step "watchdog and update units run under their own sandbox"
 systemctl start onionlab-watchdog.service || { journalctl -u onionlab-watchdog -n 20 --no-pager; fail "watchdog unit"; }
 pass "watchdog unit ran clean"
 
 step "updates go only through a separate, short-lived Tor client"
-systemctl start onionlab-update.service || { tail -30 /var/log/onionlab/admin.log; fail "update unit"; }
-grep -q "update tor client ready" /var/log/onionlab/admin.log \
-  && pass "update ran through Tor" || { tail -20 /var/log/onionlab/admin.log; fail "update did not use Tor"; }
+systemctl start onionlab-update.service || { tail -30 /run/onionlab-log/admin.log; fail "update unit"; }
+grep -q "update tor client ready" /run/onionlab-log/admin.log \
+  && pass "update ran through Tor" || { tail -20 /run/onionlab-log/admin.log; fail "update did not use Tor"; }
 pgrep -f '[u]pdate-client' >/dev/null && fail "update tor client still running"
 for t in apt-daily.timer apt-daily-upgrade.timer dnf-makecache.timer dnf5-makecache.timer; do
   case "$(systemctl is-enabled "$t" 2>/dev/null)" in
@@ -163,7 +174,7 @@ for u in onionlab-tor onionlab-app; do id "$u" >/dev/null 2>&1 && fail "user $u 
 nft list table inet onionlab >/dev/null 2>&1 && fail "firewall left behind"
 [ ! -e /etc/ssh/sshd_config.d/10-onionlab-hardening.conf ] || fail "sshd drop-in left behind"
 [ ! -e /etc/systemd/system/onionlab-tor.service ] || fail "unit left behind"
-[ ! -e /var/log/onionlab ] || fail "logs left behind"
+[ ! -e /run/onionlab-log ] || fail "logs left behind"
 "$SRC/install.sh" -y -q ${EXTRA_INSTALL_ARGS:-} > /tmp/install3.out 2>&1 || { cat /tmp/install3.out; fail "reinstall"; }
 grep -q "^$URL\$" /tmp/install3.out && pass "identity preserved across uninstall" || fail "identity lost"
 
@@ -172,5 +183,9 @@ onionlab uninstall -y --purge --remove-packages >/dev/null
 [ ! -e /var/lib/onionlab-tor ] || fail "identity not purged"
 hash -r 2>/dev/null || true   # dash caches command paths: forget the removed binary
 command -v tor >/dev/null 2>&1 && fail "tor package not removed"
+for f in /etc/sysctl.d/90-onionlab.conf /etc/systemd/coredump.conf.d/50-onionlab.conf \
+         /etc/systemd/journald.conf.d/50-onionlab.conf; do
+  [ -e "$f" ] && fail "$f left behind by uninstall"
+done
 pass "purged"
 printf '\nALL TESTS PASSED\n'

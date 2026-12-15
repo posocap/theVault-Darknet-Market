@@ -6,6 +6,8 @@ description="onionlab dedicated tor instance"
 command="@TOR@"
 command_args="--defaults-torrc /dev/null -f /etc/onionlab/torrc --RunAsDaemon 0"
 command_user="onionlab-tor:onionlab-tor"
+# No core dumps: they would put keys and secrets on disk.
+rc_ulimit="-c 0"
 supervisor="supervise-daemon"
 respawn_delay=5
 respawn_max=0

@@ -142,11 +142,16 @@ are loaded from `onionlab.ini` by short name or `module:Class` from `site/`.
   `--allow-port`/`--no-firewall`. Kernels without nf_tables (OpenVZ/LXC
   VPS) get a warning, not a failure.
 - **SSH:** a drop-in `10-onionlab-hardening.conf` (sorts before
-  `50-cloud-init.conf`; sshd takes the first value). Password/keyboard-
-  interactive login is disabled only if root or a sudo/wheel/admin member
-  has a key in its effective `AuthorizedKeysFile`. If an
-  `AuthorizedKeysCommand` is configured, key access is unknowable, so
-  passwords stay on. Validated with `sshd -t` (removed if invalid);
+  `50-cloud-init.conf`; sshd takes the first value). SSH is key-only,
+  always (owner's rule: no password-based access, ever):
+  `AuthenticationMethods publickey`, passwords and keyboard-interactive off.
+  To avoid lockouts, `preflight` refuses to install (before changing
+  anything) unless root or a sudo/wheel/admin member has a key in its
+  effective `AuthorizedKeysFile`; with an `AuthorizedKeysCommand` that cannot
+  be verified, so it refuses too. If sshd still allows non-key logins after
+  reload (an earlier drop-in), install fails loudly. `[host] ssh_hardening =
+  no` and `--no-ssh-hardening` were removed (an old config with `no` is
+  rejected). Validated with `sshd -t` (removed if invalid);
   effective value re-checked with `sshd -T`; `reload`, never restart.
 - **Updates:** `onionlab-update.timer` (daily, randomized): tor upgrade, then
   distro security updates (`unattended-upgrade`, `dnf --security`, `zypper
@@ -157,6 +162,22 @@ are loaded from `onionlab.ini` by short name or `module:Class` from `site/`.
 - **Time:** enables chrony when no time sync service runs (not in containers).
 - **Relay refusal:** a public `tor` listener or an `ORPort` in any system
   torrc blocks installation unless `--allow-relay-host`.
+
+Kernel, crash-dump and log hardening (`hardening.py`, `[host]
+kernel_hardening` / `volatile_logs`, both default on, removed by uninstall):
+sysctl drop-in (kptr/dmesg restrict, no unprivileged eBPF, BPF JIT
+hardening, ptrace scope 1, protected links/fifos/regular, SYN cookies, **TCP
+timestamps off** — uptime/clock-skew fingerprinting of hidden-service hosts —
+no redirects/source routing, loose rp_filter), applied by writing /proc/sys
+directly so it works without procps. Core dumps: `LimitCORE=0` /
+`rc_ulimit="-c 0"` on tor and the app, systemd-coredump `Storage=none`,
+`fs.suid_dumpable=0` (tor also sets itself non-dumpable). journald:
+`Storage=volatile`, 64 MB, 2-day retention, no syslog forwarding. onionlab's own
+admin log is in /run/onionlab-log (tmpfs: never on disk, gone at reboot) and
+capped at 1 MiB. No audit logging is added (no auditd, no persistent
+command history). Deliberately not added: auditd (more logs), an AppArmor profile
+for tor on Debian/Ubuntu (systemd sandboxing covers the same ground; a
+profile is a reasonable follow-up).
 
 ### 2.8 Packaging
 - Debian/Ubuntu: deb.torproject.org, used only after checking that the
@@ -296,7 +317,7 @@ touching the running service. See `site/README.md`.
 | RHEL family without EPEL; Amazon Linux | EPEL handled; Amazon Linux unsupported (no tor package) |
 | Debian `tor.service` wrapper | irrelevant: own unit |
 | `pacman -Sy` partial upgrades | `-Syu` |
-| `readonly LOG_FILE` + `/tmp` fallback | no `/tmp`; Python logging to `/var/log/onionlab` |
+| `readonly LOG_FILE` + `/tmp` fallback | no `/tmp`; Python logging to `/run/onionlab-log` |
 | uninstall left the log (address, token), ACLs | everything removed; no ACLs used |
 | unbounded threads / slowloris / per-request subprocess | §2.5 |
 | `Server` banner | removed, plus `Date` |
