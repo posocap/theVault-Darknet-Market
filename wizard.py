@@ -244,6 +244,10 @@ def interactive() -> int:
             lines.append(line)
         text = set_value(text, "tor", "bridge_lines", "\n    ".join([""] + lines))
 
+    key = choose_identity()
+    if key is not None:
+        text = set_value(text, "tor", "identity", key)
+
     # Atomic, with the previous file kept as onionlab.ini.bak.
     if os.path.exists(CONFIG):
         shutil.copy2(CONFIG, CONFIG + ".bak")
@@ -279,6 +283,51 @@ def interactive() -> int:
 
 # ---------------------------------------------------------------- check / preview
 
+def choose_identity():
+    """Ask which onion address to use; return the [tor] identity value
+    (a key folder inside this repository), "" for random, or None to keep."""
+    pick = choose("\nOnion address?", [
+        ("random", "tor picks one at the first install"),
+        ("vanity", "generate one that starts with a word you choose (podman/docker)"),
+        ("existing", "use a key folder you already have (from mkp224o or a backup)"),
+    ])
+    keys = os.path.join(REPO, "identity")
+    if pick == 1:
+        return ""
+    if pick == 2:
+        word = ask("  Start of the address (a-z and 2-7; up to 6 characters is quick)", "")
+        before = set(os.listdir(keys)) if os.path.isdir(keys) else set()
+        import vanity
+        try:
+            vanity.main([word, "--out", keys])
+        except SystemExit as exc:
+            if exc.code:
+                print("  Not generated; keeping the current setting.")
+                return None
+        new = sorted(set(os.listdir(keys)) - before)
+        return os.path.join("identity", new[0]) if new else None
+    src = os.path.abspath(os.path.expanduser(ask("  Key folder (contains hs_ed25519_secret_key)", "")))
+    sys.path.insert(0, os.path.join(REPO, "admin"))
+    from onionlab_admin.common import Fatal
+    from onionlab_admin.identity import read_identity
+    try:
+        found = read_identity(src)
+    except Fatal as exc:
+        print("  Not usable: %s" % exc)
+        return None
+    # Kept inside the repository so it is deployed with it (git ignores it).
+    dest = os.path.join(keys, found["address"])
+    if os.path.realpath(src) != os.path.realpath(dest):
+        os.makedirs(keys, 0o700, exist_ok=True)
+        os.chmod(keys, 0o700)
+        if os.path.exists(dest):
+            shutil.rmtree(dest)
+        shutil.copytree(src, dest, symlinks=False)
+        os.chmod(dest, 0o700)
+    print("  Using %s" % found["address"])
+    return os.path.join("identity", found["address"])
+
+
 def check() -> int:
     from onionlab_app.config import ConfigError, build
     # The server-side settings ([tor], [host]) are validated by the same code
@@ -287,7 +336,12 @@ def check() -> int:
     from onionlab_admin.common import Fatal
     from onionlab_admin.settings import Settings
     try:
-        Settings.load(CONFIG)
+        settings = Settings.load(CONFIG)
+        key = settings.parser.get("tor", "identity").strip()
+        if key:
+            from onionlab_admin.identity import read_identity
+            address = read_identity(os.path.join(REPO, key))["address"]
+            print("onion address: %s" % address)
     except Fatal as exc:
         print("check FAILED: %s" % exc)
         return 1

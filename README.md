@@ -1,5 +1,8 @@
 # onionlab
 
+**New here? Start with [QUICKSTART.md](QUICKSTART.md)** — six steps from a
+fresh VPS to a working `.onion` site.
+
 One command turns a fresh Linux VPS into a hardened Tor v3 onion service:
 a demo site (hello world, captcha-protected registration and sign-in) on a
 dedicated, sandboxed tor instance, plus host hardening (firewall, SSH,
@@ -97,7 +100,17 @@ container (no compiler needed), downloading it through your local Tor and
 refusing it unless it matches a pinned SHA-256 (the release is signed by its
 author, key `5ADE4BE94F65E3C9BCBDD7D89BADDA2DAF6F01A8`). Each extra character
 takes about 32 times longer: 6 characters take minutes, 7 about an hour, 8 a
-day or more. Copy the resulting directory to the server, then:
+day or more.
+
+The simplest way to use it: set it in the configuration (the wizard does this
+when you pick "existing" or "vanity"), and every install uses it:
+
+```ini
+[tor]
+identity = identity/mysite….onion
+```
+
+Or pass it by hand, at install time or later on an installed server:
 
 ```sh
 sudo ./install.sh --identity ./mysite….onion/       # at install time, or later:

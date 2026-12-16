@@ -185,6 +185,16 @@ pass "imported identity published and reachable: $NEW"
 stop_client_tor
 onionlab identity import /tmp/id-orig --yes >/dev/null || fail "re-import original"
 [ "$(onionlab address)" = "$URL" ] && pass "original identity restored" || fail "restore"
+# The configured route: [tor] identity names a key folder in the repository.
+mkdir -p "$SRC/identity" && cp -r /tmp/newid/hs "$SRC/identity/demo.onion"
+chmod 700 "$SRC/identity" "$SRC/identity/demo.onion"
+cp "$SRC/config/onionlab.ini" /tmp/ini.orig
+sed -i 's|^identity =.*|identity = identity/demo.onion|' "$SRC/config/onionlab.ini"
+"$SRC/install.sh" -y -q ${EXTRA_INSTALL_ARGS:-} > /tmp/install-id.out 2>&1 || { cat /tmp/install-id.out; fail "install with [tor] identity"; }
+grep -q "^http://$NEW\$" /tmp/install-id.out && pass "configured key folder used ([tor] identity)" \
+  || { cat /tmp/install-id.out; fail "[tor] identity ignored"; }
+cp /tmp/ini.orig "$SRC/config/onionlab.ini"; rm -rf "$SRC/identity"
+onionlab identity import /tmp/id-orig --yes >/dev/null || fail "restore after config test"
 printf 'x' >> /tmp/newid/hs/hs_ed25519_secret_key
 onionlab identity import /tmp/newid/hs --yes >/dev/null 2>&1 && fail "corrupt key accepted"
 pass "corrupt key rejected"

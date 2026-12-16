@@ -12,7 +12,8 @@ from .common import Fatal
 
 DEFAULTS = {
     "app": {"port": "8085", "proxy_protocol": "yes"},
-    "tor": {"pow": "auto", "max_streams": "32", "bridges": "auto", "bridge_lines": ""},
+    "tor": {"pow": "auto", "max_streams": "32", "bridges": "auto", "bridge_lines": "",
+            "identity": ""},
     "host": {"firewall": "yes", "allow_ports": "",
              "auto_updates": "yes", "updates_via_tor": "yes", "kernel_hardening": "yes",
              "volatile_logs": "yes", "time_sync": "yes", "tor_repo": "yes",

@@ -471,7 +471,11 @@ def install(args) -> int:
 
     info("onionlab %s on %s (%s, %s)" % (__version__, distro.pretty, distro.family or "?",
                                          services.kind))
-    new_identity = identity.read_identity(os.path.abspath(args.identity)) if args.identity else None
+    # --identity wins; otherwise [tor] identity (relative to the repository).
+    key_dir = args.identity or settings.parser.get("tor", "identity").strip()
+    if key_dir and not os.path.isabs(key_dir) and not args.identity:
+        key_dir = os.path.join(repo, key_dir)
+    new_identity = identity.read_identity(os.path.abspath(key_dir)) if key_dir else None
     ssh = preflight(settings, services, state, args)
     if args.stop_system_tor:
         _stop_system_tor(services, state)
