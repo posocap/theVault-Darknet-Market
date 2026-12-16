@@ -15,7 +15,7 @@ python3 wizard.py check      # validate config and your modules
 | piece          | config key           | built-in choices    | your own                       |
 |----------------|----------------------|---------------------|--------------------------------|
 | whole website  | `[app] site`         | `demo`, `static`    | `module:create_app`            |
-| captcha        | `[captcha] provider` | `simple`, `none`    | `module:Class`                 |
+| captcha        | `[captcha] provider` | `circle`, `simple`, `none` | `module:Class`          |
 | accounts       | `[auth] backend`     | `sqlite`, `none`    | `module:Class`                 |
 | page look      | —                    | built-in templates  | `site/templates/*.html`        |
 | styles, images | —                    | built-in style.css  | `site/static/style.css`, ...   |

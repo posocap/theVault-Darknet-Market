@@ -106,4 +106,5 @@ common ones:
 | the distribution's own tor is running | add `--stop-system-tor` (it is restored when you uninstall) |
 | this system cannot give the full protection | usually a container-type VPS: better to use a real VM; or add `--allow-weaker` |
 
-More detail: [README.md](README.md). Design and security notes: [AUDIT.md](AUDIT.md).
+Next steps (customizing, your own address, replacing the demo with your
+site, day-to-day use): [GUIDE.md](GUIDE.md). Security design: [AUDIT.md](AUDIT.md).

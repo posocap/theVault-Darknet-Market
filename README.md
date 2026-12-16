@@ -1,7 +1,8 @@
 # onionlab
 
 **New here? Start with [QUICKSTART.md](QUICKSTART.md)** — six steps from a
-fresh VPS to a working `.onion` site.
+fresh VPS to a working `.onion` site. Everything else (customizing, your
+own address, replacing the demo, day-to-day use): [GUIDE.md](GUIDE.md).
 
 One command turns a fresh Linux VPS into a hardened Tor v3 onion service:
 a demo site (hello world, captcha-protected registration and sign-in) on a
