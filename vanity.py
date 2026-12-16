@@ -33,7 +33,7 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from bundle import die, engine, local_tor_proxy  # noqa: E402
+from bundle import die, engine, local_tor_proxy, pull  # noqa: E402
 
 VERSION = "1.7.0"
 URL = ("https://github.com/cathugger/mkp224o/releases/download/v%s/mkp224o-%s-src.tar.gz"
@@ -53,8 +53,15 @@ cd mkp224o-*
 [ -x ./configure ] || ./autogen.sh >/dev/null
 ./configure --enable-amd64-51-30k >/dev/null 2>&1 || ./configure >/dev/null
 make -j"$(nproc)" >/dev/null
+# The generator and its library go to /bin2; the key is made later in a
+# separate container with no network at all.
+cp mkp224o /bin2/ && cp -L /usr/lib/*/libsodium.so.* /bin2/ 2>/dev/null || true
+"""
+
+GENERATE = r"""
+set -eu
 echo "generating (Ctrl+C to stop)..."
-./mkp224o -n "$COUNT" -d /out ${THREADS:+-t "$THREADS"} -s "$PREFIX"
+LD_LIBRARY_PATH=/bin2 /bin2/mkp224o -n "$COUNT" -d /out ${THREADS:+-t "$THREADS"} -s "$PREFIX"
 """
 
 
@@ -76,7 +83,12 @@ def main(argv=None) -> int:
     if len(prefix) >= 8:
         print("warning: %d characters can take days to weeks on one computer" % len(prefix))
     proxy = "" if args.direct else (args.proxy if args.proxy is not None else local_tor_proxy())
-    print("downloads via %s" % (proxy or "DIRECT (no local Tor found)"))
+    if proxy and not proxy.startswith("socks5h://"):
+        die("--proxy must be socks5h://HOST:PORT (DNS through the proxy)")
+    if not proxy and not args.direct:
+        die("no local Tor found (9050/9150): start Tor, pass --proxy, or accept a direct "
+            "download with --direct")
+    print("downloads via %s" % (proxy or "DIRECT"))
     eng = engine()
 
     work = tempfile.mkdtemp(prefix="vanity-")
@@ -96,15 +108,22 @@ def main(argv=None) -> int:
         out = os.path.abspath(args.out)
         os.makedirs(out, 0o700, exist_ok=True)
         os.chmod(out, 0o700)
-        os.chmod(work, 0o755)
-        run = [eng, "run", "--rm", "-v", work + ":/src:ro,Z", "-v", out + ":/out:Z",
-               "-e", "PROXY=" + proxy, "-e", "PREFIX=" + prefix,
-               "-e", "COUNT=%d" % max(1, args.count),
-               "-e", "THREADS=" + (str(args.threads) if args.threads > 0 else "")]
+        digest = pull(eng, IMAGE, proxy)              # also pulled through Tor
+        image = "%s@%s" % (IMAGE.split(":")[0], digest)
+        bin2 = os.path.join(work, "bin")
+        os.makedirs(bin2)
+        build = [eng, "run", "--rm", "-v", work + ":/src:ro,Z", "-v", bin2 + ":/bin2:Z",
+                 "-e", "PROXY=" + proxy]
         if proxy:
-            run += ["--network", "host"]
-        run += [IMAGE, "sh", "-c", SCRIPT]
-        if subprocess.run(run).returncode != 0:
+            build += ["--network", "host"]        # to reach the local Tor port
+        if subprocess.run(build + [image, "sh", "-c", SCRIPT]).returncode != 0:
+            die("building mkp224o failed (see messages above)")
+        gen = [eng, "run", "--rm", "--network", "none", "-v", bin2 + ":/bin2:ro,Z",
+               "-v", out + ":/out:Z", "-e", "PREFIX=" + prefix,
+               "-e", "COUNT=%d" % max(1, args.count),
+               "-e", "THREADS=" + (str(args.threads) if args.threads > 0 else ""),
+               image, "sh", "-c", GENERATE]
+        if subprocess.run(gen).returncode != 0:
             die("mkp224o failed (see messages above)")
     finally:
         shutil.rmtree(work, ignore_errors=True)

@@ -33,10 +33,17 @@ def main(argv=None) -> int:
     state_dir = args.state_dir.split(":")[0]
     try:
         wsgi_app, cfg = build(args.config, args.site_dir, state_dir)
-        limits = Limits(max_connections=cfg.getint("max_connections"),
-                        rate_per_second=cfg.getfloat("rate_per_second"),
-                        rate_burst=cfg.getfloat("rate_burst"),
-                        max_body_bytes=cfg.getint("max_body_bytes"))
+        values = {"max_connections": (cfg.getint("max_connections"), 1, 4096),
+                  "rate_per_second": (cfg.getfloat("rate_per_second"), 0.1, 1000),
+                  "rate_burst": (cfg.getfloat("rate_burst"), 1, 10000),
+                  "max_body_bytes": (cfg.getint("max_body_bytes"), 1024, 8 * 1024 * 1024)}
+        for name, (value, low, high) in values.items():
+            if not low <= value <= high:
+                raise ConfigError("[app] %s must be between %s and %s" % (name, low, high))
+        limits = Limits(max_connections=values["max_connections"][0],
+                        rate_per_second=values["rate_per_second"][0],
+                        rate_burst=values["rate_burst"][0],
+                        max_body_bytes=values["max_body_bytes"][0])
         port = args.port if args.port is not None else cfg.getint("port")
         proxy = cfg.getboolean("proxy_protocol") and not args.no_proxy_protocol
     except (ConfigError, ValueError, OSError) as exc:

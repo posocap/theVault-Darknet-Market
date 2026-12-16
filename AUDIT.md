@@ -123,10 +123,12 @@ Standard-library WSGI stack:
 The app listens on a Unix socket only tor may open (group `onionlab-web`;
 tor's `HiddenServicePort 80 unix:…`), never on TCP, and requires tor's PROXY
 line, so other local accounts cannot reach it or bypass client
-authorization. It has no network at all (`PrivateNetwork=yes`,
-`RestrictAddressFamilies=AF_UNIX`) and the firewall rejects any IP traffic
-from its uid (the enforcement on OpenRC), so even a compromised app cannot
-reveal the server's IP by connecting out. It reads `app.ini`, which has no
+authorization. Under systemd it has no network at all (`PrivateNetwork=yes`,
+`RestrictAddressFamilies=AF_UNIX`), and on every init system the firewall
+rejects any IP traffic from its uid; on OpenRC that rule is the only
+enforcement, so the app's service requires the firewall service and does
+not start without it. A compromised app cannot reveal the server's IP by
+connecting out. It reads `app.ini`, which has no
 bridge lines or host settings. The app has no access to
 tor's files or control socket (v0.1's app held the control cookie, which
 allows `GETINFO address`).
@@ -136,11 +138,17 @@ allows `GETINFO address`).
 (`register`/`authenticate`/`create_session`/`session_user`/`end_session`)
 are loaded from `onionlab.ini` by short name or `module:Class` from `site/`.
 
-- Built-in captcha: 5 characters from a confusable-free alphabet rendered to
-  a grayscale PNG in pure Python (no JS/SVG). Answers server-side only,
-  single-use, expiring, store bounded; constant-time compare. The image is
-  deterministic per challenge, so reloading cannot be used to average out
-  noise. **Honest limit:** OCR-breakable; it raises spam cost, nothing more.
+- Built-in captchas, both pure Python PNG, no JS/SVG, answers server-side
+  only, single-use, expiring, store bounded, picture fixed per challenge:
+  `circle` (default): click the shape with a gap; per-install look, URL path
+  and field names (no shared fingerprint); a random click wins ~1 in 40-80.
+  `simple`: 5 characters to type; OCR-breakable. **Honest limit:** both are
+  filters that raise spam cost, nothing more; tor's PoW defense is the
+  real DoS protection.
+- Demo fingerprint: the demo's page layout, CSS, routes (`/login`,
+  `/register`) and generic cookie names are the same on every install. The
+  operator is expected to replace the demo site (§3); until then a visitor
+  who knows this demo can recognise it.
 - Built-in accounts: SQLite + scrypt (N=2^15, r=8, ~32 MiB), parameters
   stored per hash and bounds-checked on verify (a tampered DB cannot DoS).
   Hashing concurrency bounded. Unknown users hash a dummy (no timing
@@ -464,3 +472,28 @@ and reports them in `status` (a VM gets the full sandbox).
 | Muse-10, Grok-5 | failed install reported by the watchdog; exact tor version compare; `TimeoutStartSec=300` |
 | Muse-14 | `--image-digest`; closure test install; required packages enforced; Debian semanage; bridge dedupe/expiry/servername; Tor repo half-setup removed; firewall before chrony; SELinux via `/sys/fs/selinux`; Mageia-style fedora-likes refused before any change; wizard atomic save, full check, preview cleanup; CLI overrides persisted to the config |
 | Grok-6 chrony | kept (tor needs a correct clock); documented as remaining clearnet traffic in §1 |
+
+## 8. Round-3 audit resolution (AUDIT-MIDAS-ROUND3-bdd1653)
+
+| finding | resolution |
+|---|---|
+| 1 watchdog firewall race | every repair under the global lock, state re-read inside it; busy = report only |
+| 2 install.sh signer parity | shell accepts a strict subset (root's plain keys, only if sshd allows root key login, StrictModes, not locked); same version rule as Python; future-dated bundles refused |
+| 3 SSH proof residuals | `user@host` AllowUsers counts only for the current client address; `expiry-time` keys and key types outside `PubkeyAcceptedAlgorithms` excluded; per-user `sshd -T -C` (Match) for key files; `forced-commands-only` kept; SIGHUP for a hand-started sshd; unanswerable daemon probe is fatal when an ssh client exists |
+| 4 bundle freshness | future `created` refused (Python and shell); the newest-bundle record is written only after a successful install |
+| 5 closure proof | a fresh container of the target, no network, only the bundle mounted, RPM with gpgcheck=1 |
+| 6 vanity | image pulled through Tor and pinned by digest; socks5h only; no-Tor requires `--direct`; the key is generated in a container with no network |
+| 7 builder | 0700 work dir; output symlinks refused; digest required; one Moat request (+ defaults) with a generic User-Agent |
+| 8 control client | line, reply, data and event-queue limits; one deadline per reply |
+| 9 other tor | any running tor not owned by onionlab's accounts is detected by executable; units can be stopped with `--stop-system-tor`, others must be stopped by the operator |
+| 10 runtime direct gates | `--allow-direct` recorded at install; updates refuse `bridges=none` / `updates_via_tor=no` without it |
+| 11 update guard | the guard is lifted only after tor is confirmed stopped |
+| 12 firewall | DHCP ports count as expected only for known DHCP clients |
+| 13 uninstall verification | also checks the update guard table, created accounts and onionlab tor processes |
+| 14 hardening | effective journald Storage verified via `systemd-analyze cat-config`; `unprivileged_bpf_disabled=2` kept; prior values restored when switched off; no prior recorded after state loss; purge removes loose files |
+| 15 accounts/files | reused accounts must be system accounts without login; the socket group may hold only tor and the app; repository symlinks refused; temp files `mkstemp` (O_EXCL); staging symlink unlinked |
+| 16 identity | new backup completed before older ones are removed, unique names; failed key write restores the old key; client removal rolls back |
+| 17 web | `write()` counted in the 8 MB cap; CR/LF/NUL in response headers refused; security headers on error responses; login throttle tracks valid usernames only; OpenRC app requires the firewall service |
+| 18 low | wizard defaults to bridges `auto`; unknown config sections refused; settings rewrite via mkstemp; system dirs first in PATH (also install.sh); environment allow-list; timed-out commands killed with their process group; static cap 8 MB; app numeric settings bounded; docs corrected |
+| owner decisions | dedicated bundle signer (OQ-4); demo fingerprint (replace the demo, §2.6); SELinux enforcing, Rocky and no-Python Debian need VMs (OQ-1/3) |
+

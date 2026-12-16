@@ -18,6 +18,7 @@ import ipaddress
 import os
 import pwd
 import re
+import signal
 import tempfile
 import socket
 import struct
@@ -104,10 +105,16 @@ def udp_sockets():
 UDP_EXPECTED = {68, 546}
 
 
+DHCP_CLIENTS = ("dhclient", "dhcpcd", "systemd-networkd", "NetworkManager", "udhcpc",
+                "dhcpd6", "wicked", "connmand")
+
+
 def public_udp_listeners(allowed: set) -> list:
     seen, result = set(), []
     for sock in udp_sockets():
-        if is_public(sock["ip"]) and sock["port"] not in UDP_EXPECTED \
+        dhcp = sock["port"] in UDP_EXPECTED and \
+            os.path.basename(sock.get("exe", "")).split(" ")[0] in DHCP_CLIENTS
+        if is_public(sock["ip"]) and not dhcp \
                 and sock["port"] not in allowed and sock["port"] not in seen:
             seen.add(sock["port"])
             result.append(sock)
@@ -222,16 +229,20 @@ PUBKEY_RE = re.compile(r"(?:^|\s)((?:ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-nistp(?:
                        r"sk-(?:ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com))\s+"
                        r"([A-Za-z0-9+/]{60,}={0,3})(?:\s|$)")
 # Key options under which a key does not give its holder a normal shell.
-NOT_A_LOGIN = ("cert-authority", "command=", "from=")
+NOT_A_LOGIN = ("cert-authority", "command=", "from=", "expiry-time=")
+# Key type -> signature algorithms sshd must accept for it to work.
+KEY_ALGOS = {"ssh-rsa": ("rsa-sha2-512", "rsa-sha2-256", "ssh-rsa")}
 
 
 def _sudoers_users() -> set:
     """Users granted ALL in sudoers (sudo skips sudoers.d names with '.' or '~')."""
     names = set()
     files = ["/etc/sudoers"]
-    if os.path.isdir("/etc/sudoers.d"):
+    try:
         files += [os.path.join("/etc/sudoers.d", n) for n in sorted(os.listdir("/etc/sudoers.d"))
                   if "." not in n and not n.endswith("~")]
+    except OSError:
+        pass
     for path in files:
         try:
             with open(path, encoding="utf-8", errors="replace") as fh:
@@ -303,8 +314,18 @@ def account_can_log_in(pw, conf: dict) -> bool:
         return False                  # without PAM, sshd refuses locked accounts
     groups = _user_groups(pw)
 
+    client = _ssh_connection()
+
     def matches(patterns, name):
-        return any(fnmatch.fnmatch(name, p.split("@", 1)[0]) for p in patterns)
+        for p in patterns:
+            user, _, host_part = p.partition("@")
+            if not fnmatch.fnmatch(name, user):
+                continue
+            # user@host only proves access from that host: count it only
+            # when it matches the address this install runs over.
+            if not host_part or (client and fnmatch.fnmatch(client[0], host_part)):
+                return True
+        return False
 
     def values(key):
         return [v for line in conf.get(key, []) for v in line.split()]
@@ -388,21 +409,50 @@ def login_keys(pw, conf: dict) -> list:
             options = line[:m.start()].lower()
             if any(opt in options for opt in NOT_A_LOGIN):
                 continue
+            accepted = [a.strip() for line_ in conf.get("pubkeyacceptedalgorithms", [])
+                        for a in line_.split(",")]
+            if accepted and not any(a in accepted for a in
+                                    KEY_ALGOS.get(m.group(1), (m.group(1),))):
+                continue                          # sshd would refuse this key type
             key = "%s %s" % (m.group(1), m.group(2))
             if not _revoked(key, conf):
                 keys.append(key)
     return keys
 
 
+def user_conf(user: str, conf: dict) -> dict:
+    """sshd's settings as they apply to ``user`` (Match blocks included),
+    from the address this install runs over (else localhost)."""
+    binary = sshd_binary()
+    if not binary:
+        return conf
+    conn = _ssh_connection()
+    addr = conn[0] if conn else "127.0.0.1"
+    proc = run([binary, "-T", "-C", "user=%s,host=localhost,addr=%s" % (user, addr)],
+               check=False)
+    if proc.returncode != 0:
+        return conf
+    out: dict = {}
+    for line in proc.stdout.splitlines():
+        key, _, value = line.partition(" ")
+        out.setdefault(key.lower(), []).append(value.strip())
+    return out
+
+
 def admins_with_keys(conf: dict) -> list:
-    """Admin accounts that sshd would let in with at least one usable key.
+    """Admin accounts that sshd would let in with at least one usable key,
+    each judged by the settings that apply to that account.
 
     Returns [] if keys are supplied by an AuthorizedKeysCommand we cannot
     evaluate (then we must not assume key access exists)."""
-    if any(v.lower() != "none" for v in conf.get("authorizedkeyscommand", ["none"])):
-        return []
-    return [pw.pw_name for pw in admin_users()
-            if account_can_log_in(pw, conf) and login_keys(pw, conf)]
+    found = []
+    for pw in admin_users():
+        c = user_conf(pw.pw_name, conf) if conf else conf
+        if any(v.lower() != "none" for v in c.get("authorizedkeyscommand", ["none"])):
+            continue
+        if account_can_log_in(pw, c) and login_keys(pw, c):
+            found.append(pw.pw_name)
+    return found
 
 
 def admin_public_keys() -> list:
@@ -461,8 +511,9 @@ def harden_sshd(services: Services, state: dict) -> None:
              "PasswordAuthentication no", "KbdInteractiveAuthentication no",
              "PermitEmptyPasswords no",
              # Never loosen a stricter existing root policy.
-             "PermitRootLogin %s" % ("no" if _first(conf, "permitrootlogin").lower() == "no"
-                                     else "prohibit-password"),
+             "PermitRootLogin %s" % (_first(conf, "permitrootlogin").lower()
+                                     if _first(conf, "permitrootlogin").lower() in
+                                     ("no", "forced-commands-only") else "prohibit-password"),
              "X11Forwarding no", "MaxAuthTries 4", "LoginGraceTime 30"]
     pq = pq_kex_supported()
     # '^' moves these to the front of sshd's default list: PQ is preferred,
@@ -508,9 +559,12 @@ def harden_sshd(services: Services, state: dict) -> None:
                             "setting and re-run" % (user, addr))
     # 2. The running daemon itself: ask it which login methods it offers.
     offered = running_sshd_methods(keyed[0])
+    if offered is None and which("ssh"):
+        raise Fatal("could not ask the running sshd which login methods it offers; key-only "
+                    "SSH is not proven (is sshd listening?)")
     if offered is None:
-        warn("could not ask the running sshd which login methods it offers (no ssh client "
-             "or no local listener); its configuration was verified instead")
+        warn("no ssh client here to ask the running sshd; its configuration was verified "
+             "instead (install openssh-client to check the daemon itself)")
     elif offered != {"publickey"}:
         raise Fatal("the running sshd still offers %s; it did not apply the key-only "
                     "configuration (restart it, or check for a second sshd)"
@@ -574,10 +628,20 @@ def _reload_sshd(services: Services) -> bool:
     """Reload a running sshd. Socket-activated sshd (Ubuntu's ssh.socket)
     reads the configuration per connection and needs none. True on success."""
     if services.kind == "systemd":
-        good = True
+        good, reloaded = True, False
         for unit in ("ssh.service", "sshd.service"):
             if services.is_active(unit):
+                reloaded = True
                 good = run(["systemctl", "reload", unit], check=False).returncode == 0 and good
+        if not reloaded:
+            # Not run by a known unit (socket activation needs no reload; a
+            # hand-started daemon does): send its listener SIGHUP directly.
+            for sock in tcp_sockets((TCP_LISTEN,)):
+                if is_sshd(sock) and sock["pid"]:
+                    try:
+                        os.kill(sock["pid"], signal.SIGHUP)
+                    except OSError:
+                        good = False
         return good
     if run(["rc-service", "sshd", "status"], check=False).returncode != 0:
         return True
@@ -609,6 +673,37 @@ def egress_block_enforced(python: str) -> bool:
                 "-p", "IPAddressDeny=any", "-p", "IPAddressAllow=localhost",
                 python, "-I", "-c", _EGRESS_PROBE], check=False, timeout=60)
     return proc.stdout.strip() == "blocked"
+
+
+def other_tor_processes() -> list:
+    """Running tor processes that are not onionlab's own (by executable and
+    owner, not name): (pid, user, cmdline)."""
+    ours = set()
+    for name in ("onionlab-tor", "onionlab-upd"):
+        try:
+            ours.add(pwd.getpwnam(name).pw_uid)
+        except KeyError:
+            pass
+    found = []
+    for proc in glob.glob("/proc/[0-9]*"):
+        try:
+            exe = os.readlink(proc + "/exe")
+            uid = os.stat(proc).st_uid
+        except OSError:
+            continue
+        if os.path.basename(exe).split(" ")[0] != "tor" or uid in ours:
+            continue
+        try:
+            with open(proc + "/cmdline", "rb") as fh:
+                cmd = fh.read().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+        except OSError:
+            cmd = exe
+        try:
+            user = pwd.getpwuid(uid).pw_name
+        except KeyError:
+            user = str(uid)
+        found.append((int(proc.rsplit("/", 1)[1]), user, cmd[:120]))
+    return found
 
 
 # ======================================================================= relays

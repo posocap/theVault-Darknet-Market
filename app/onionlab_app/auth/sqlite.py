@@ -155,7 +155,9 @@ class SQLiteAuth:
 
     def authenticate(self, username: str, password: str):
         username = self.normalize(username)
-        if self._locked(username):
+        if not USERNAME_RE.match(username):
+            username = ""            # never track arbitrary strings (memory)
+        if username and self._locked(username):
             return None                       # too many failures: try later
         row = None
         if USERNAME_RE.match(username) and len(password) <= MAX_PASSWORD:
@@ -167,7 +169,8 @@ class SQLiteAuth:
                 db.close()
         with self._hash_slots:
             ok = verify_password(password[:MAX_PASSWORD], row[2] if row else self._dummy_hash)
-        self._record(username, bool(row and ok))
+        if username:
+            self._record(username, bool(row and ok))
         if not (row and ok):
             return None
         if not row[2].startswith("scrypt$%d$%d$%d$" % (SCRYPT_N_LOG2, SCRYPT_R, SCRYPT_P)):

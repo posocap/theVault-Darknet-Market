@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import grp
 import os
+import pwd
 import shutil
 import socket
 import sys
@@ -28,6 +29,13 @@ SYSTEMD_DIR = "/etc/systemd/system"
 
 def _create_system_user(name: str) -> bool:
     if user_exists(name):
+        # Reused only if it is the kind of account onionlab creates: a
+        # system uid without a login shell (never a person's account).
+        pw = pwd.getpwnam(name)
+        if pw.pw_uid >= 1000 or pw.pw_uid == 0 or \
+                os.path.basename(pw.pw_shell or "") not in ("nologin", "false"):
+            raise Fatal("an account named %s already exists and is not a system account "
+                        "without login; refusing to use it" % name)
         return False
     nologin = which("nologin") or "/sbin/nologin"
     if which("useradd"):
@@ -54,6 +62,13 @@ def _ensure_web_group(state: dict) -> None:
         else:
             raise Fatal("cannot create system groups: neither groupadd nor addgroup found")
         state["web_group_created"] = True
+    group = grp.getgrnam(WEB_GROUP)
+    strangers = [m for m in group.gr_mem if m not in (TOR_USER, APP_USER)] + \
+        [pw.pw_name for pw in pwd.getpwall()
+         if pw.pw_gid == group.gr_gid and pw.pw_name not in (TOR_USER, APP_USER)]
+    if strangers:
+        raise Fatal("the group %s (which may open the web app's socket) has other members: %s"
+                    % (WEB_GROUP, ", ".join(sorted(set(strangers)))))
     if TOR_USER not in grp.getgrnam(WEB_GROUP).gr_mem:
         if which("usermod"):
             run(["usermod", "-a", "-G", WEB_GROUP, TOR_USER])
@@ -69,14 +84,23 @@ def _ensure_web_group(state: dict) -> None:
 
 
 def _copy_tree(src: str, dst: str) -> None:
+    # A symlink in the repository could pull any file (say /etc/shadow) into
+    # the world-readable program directory: refuse them.
+    for root, dirs, files in os.walk(src):
+        for name in dirs + files:
+            if os.path.islink(os.path.join(root, name)):
+                raise Fatal("the repository contains a symlink, refusing to install it: %s"
+                            % os.path.join(root, name))
     shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".*"),
-                    symlinks=False)
+                    symlinks=True)
 
 
 def _install_files(repo: str, settings: Settings) -> None:
     """Replace the installed program files atomically (stage, then swap)."""
     staging = LIB_DIR + ".new"
-    if os.path.exists(staging):
+    if os.path.islink(staging):
+        os.unlink(staging)
+    elif os.path.exists(staging):
         shutil.rmtree(staging)
     os.makedirs(staging)
     _copy_tree(os.path.join(repo, "app", "onionlab_app"), os.path.join(staging, "onionlab_app"))
@@ -354,6 +378,10 @@ def _stop_system_tor(services: Services, state: dict) -> None:
         if services.kind == "systemd":
             run(["systemctl", "mask", unit])
         info("stopped the distribution's own tor (%s); uninstall restores it" % unit)
+    left = host.other_tor_processes()
+    if left:
+        raise Fatal("a tor process is still running after stopping the distribution's tor: %s"
+                    % "; ".join("pid %d (%s): %s" % p for p in left))
 
 
 def preflight(settings: Settings, services: Services, state: dict, args=None) -> set:
@@ -363,6 +391,12 @@ def preflight(settings: Settings, services: Services, state: dict, args=None) ->
         raise Fatal("[tor] bridges = none connects this server to the Tor network directly "
                     "(visible to its provider); use bridges, or accept that with --allow-direct")
     running = _system_tor_running(services, state)
+    stray = [p for p in host.other_tor_processes()
+             if not (running and args and args.stop_system_tor)]
+    if stray and not running:
+        raise Fatal("another tor process is running outside onionlab's control (it connects to "
+                    "the Tor network directly): %s\n  Stop it, then re-run."
+                    % "; ".join("pid %d (%s): %s" % p for p in stray))
     if running and not (args and args.stop_system_tor):
         raise Fatal("the distribution's own tor is running or enabled (%s): it connects to the "
                     "Tor network directly, outside onionlab's control. Re-run with "
@@ -493,7 +527,9 @@ def install(args) -> int:
         if bundle.age_days > 180 and not args.allow_old_bundle:
             raise Fatal("this bundle is %d days old (stale packages); build a fresh one, or "
                         "pass --allow-old-bundle" % bundle.age_days)
-        state["bundle_created"] = max(bundle.created, state.get("bundle_created", 0))
+        accepted_bundle = bundle.created     # recorded only once the install succeeds
+    else:
+        accepted_bundle = None
     if bundle is None:
         hint = ("build an offline bundle on your own computer: python3 wizard.py bundle "
                 "--target %s:%s" % (distro.id, distro.fields.get("VERSION_ID", "?")))
@@ -698,6 +734,11 @@ def install(args) -> int:
     else:
         _ensure_openrc_cron(services, state)
 
+    if accepted_bundle is not None:
+        state["bundle_created"] = max(accepted_bundle, state.get("bundle_created", 0))
+    # Consent to direct traffic is recorded, so later runs (daily updates)
+    # can tell an accepted setting from a config edited after the fact.
+    state["allow_direct"] = bool(args.allow_direct)
     state.update({"install_complete": True, "version": __version__,
                   "init": services.kind, "family": distro.family})
     save_state(state)

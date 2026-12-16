@@ -29,6 +29,11 @@ class ControlTimeout(ControlError):
     pass
 
 
+MAX_LINE = 64 * 1024          # bytes in one control line
+MAX_REPLY = 4 * 1024 * 1024   # bytes in one reply
+MAX_EVENTS = 10000            # queued asynchronous events
+
+
 class TorControl:
     def __init__(self, path: str = CONTROL_SOCKET, timeout: float = 10.0,
                  cookie_path: str = COOKIE_PATH, cookie_owner: str = TOR_USER):
@@ -42,6 +47,7 @@ class TorControl:
         self.sock: socket.socket | None = None
         self._buf = bytearray()
         self._events: list = []
+        self._reply_deadline = None
 
     # ------------------------------------------------------------ plumbing
     def __enter__(self) -> "TorControl":
@@ -82,6 +88,10 @@ class TorControl:
                 line = bytes(self._buf[:idx + 1])
                 del self._buf[:idx + 1]
                 return line.decode("utf-8", "replace").rstrip("\r\n")
+            if len(self._buf) > MAX_LINE:
+                raise ControlError("tor sent an over-long control line")
+            if self._reply_deadline is not None:
+                deadline = min(deadline, self._reply_deadline)
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not select.select([self.sock], [], [], remaining)[0]:
                 raise ControlTimeout("timed out waiting for tor")
@@ -91,10 +101,22 @@ class TorControl:
             self._buf += chunk
 
     def _reply(self) -> list:
-        """Read one reply; return list of (status, kind, text). Queues async events."""
-        lines = []
+        """Read one reply; return list of (status, kind, text). Queues async
+        events. Bounded in time, size and queued events, so a misbehaving
+        (or compromised) tor cannot hang or exhaust the root process."""
+        lines, size = [], 0
+        self._reply_deadline = time.monotonic() + max(self.timeout, 30.0)
+        try:
+            return self._reply_lines(lines, size)
+        finally:
+            self._reply_deadline = None
+
+    def _reply_lines(self, lines: list, size: int) -> list:
         while True:
             line = self._readline()
+            size += len(line)
+            if size > MAX_REPLY or len(self._events) > MAX_EVENTS:
+                raise ControlError("tor sent an oversized reply")
             status, kind, text = line[:3], line[3:4], line[4:]
             if status == "650":
                 event = [text]
@@ -114,11 +136,14 @@ class TorControl:
         return lines
 
     def _read_data(self) -> list:
-        data = []
+        data, size = [], 0
         while True:
             line = self._readline()
             if line == ".":
                 return data
+            size += len(line)
+            if size > MAX_REPLY:
+                raise ControlError("tor sent an oversized data block")
             data.append(line[1:] if line.startswith("..") else line)
 
     def command(self, line: str) -> list:
@@ -235,6 +260,7 @@ class TorControl:
                     continue
                 if line.startswith("650"):
                     self._events.append([line[4:]])
+                    del self._events[:-MAX_EVENTS]
             return False
         finally:
             if self.sock is not None:

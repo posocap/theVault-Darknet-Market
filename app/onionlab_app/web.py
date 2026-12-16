@@ -280,7 +280,7 @@ class StaticFiles:
     """Serve files from a directory safely (no traversal, no symlink escape,
     no hidden files, no directory listings)."""
 
-    def __init__(self, root: str, max_bytes: int = 10 * 1024 * 1024, index: str = "index.html"):
+    def __init__(self, root: str, max_bytes: int = 8 * 1024 * 1024, index: str = "index.html"):
         self.root = os.path.realpath(root)
         self.max_bytes = max_bytes
         self.index = index

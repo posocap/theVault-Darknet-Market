@@ -6,6 +6,7 @@ from __future__ import annotations
 import configparser
 import io
 import re
+import tempfile
 import os
 
 from .common import Fatal
@@ -72,6 +73,10 @@ class Settings:
                         "key-only SSH logins. Remove that line from onionlab.ini.")
         # A misspelt setting must not silently fall back to a default (it
         # could quietly turn a protection off).
+        extra = sorted(set(self.parser.sections()) - {"app", "captcha", "auth", "tor", "host"})
+        if extra:
+            raise Fatal("unknown section(s) in the configuration: %s"
+                        % ", ".join("[%s]" % s for s in extra))
         for section in ("tor", "host"):
             known = set(DEFAULTS[section]) | ({"ssh_hardening"} if section == "host" else set())
             unknown = sorted(set(self.parser.options(section)) - known)
@@ -162,9 +167,10 @@ class Settings:
                     lines += ["", "[%s]" % section]
                     insert_at = len(lines)
                 lines.insert(insert_at, "%s = %s" % (key, value))
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
+        fd, tmp = tempfile.mkstemp(prefix=".onionlab.ini.", dir=os.path.dirname(path))
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write("\n".join(lines))
+        os.chmod(tmp, os.stat(path).st_mode & 0o777)
         os.replace(tmp, path)
 
     def dump_app(self) -> str:

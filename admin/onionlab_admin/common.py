@@ -11,7 +11,9 @@ import os
 import re
 import pwd
 import shutil
+import signal
 import subprocess
+import tempfile
 import sys
 
 # ---------------------------------------------------------------- layout
@@ -137,20 +139,23 @@ def error(msg: str) -> None:
 
 # ---------------------------------------------------------------- processes
 def which(name: str) -> str | None:
-    return shutil.which(name, path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+    return shutil.which(name, path=SAFE_PATH)
 
 
 PROXY_VARS = ("http_proxy", "https_proxy", "ftp_proxy", "all_proxy", "no_proxy")
-SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# System directories first: a binary in /usr/local never shadows one the
+# distribution ships.
+SAFE_PATH = "/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin"
 
 
 def clean_env() -> dict:
     """The environment for every command: a fixed system PATH, the C locale,
     and no inherited proxy settings (an ambient proxy would silently route
     traffic; the update path sets its Tor proxy explicitly)."""
-    env = {k: v for k, v in os.environ.items()
-           if k.lower() not in PROXY_VARS and not k.startswith(("LD_", "PYTHON"))}
-    env.update(PATH=SAFE_PATH, LC_ALL="C", LANG="C")
+    # An allow-list: nothing else from the caller's environment (proxies,
+    # OPENSSL_CONF, TMPDIR, SSH_AUTH_SOCK, LD_*, ...) reaches root's commands.
+    env = {k: os.environ[k] for k in ("TERM",) if k in os.environ}
+    env.update(PATH=SAFE_PATH, LC_ALL="C", LANG="C", HOME="/root")
     return env
 
 
@@ -171,16 +176,28 @@ def run(cmd, check: bool = True, capture: bool = True, timeout: float | None = 6
         extra = {"user": as_user, "group": gid,
                  "extra_groups": [], "cwd": "/"}
     try:
-        proc = subprocess.run(cmd, capture_output=capture, text=True, timeout=timeout,
-                              env=full_env, input=input_text, **extra)
+        # Own process group, so a timeout kills everything it started.
+        child = subprocess.Popen(cmd, stdout=subprocess.PIPE if capture else None,
+                                 stderr=subprocess.PIPE if capture else None,
+                                 stdin=subprocess.PIPE if input_text is not None else
+                                 subprocess.DEVNULL, text=True, env=full_env,
+                                 start_new_session=True, **extra)
     except FileNotFoundError:
         if check:
             raise Fatal("command not found: %s" % cmd[0])
         return subprocess.CompletedProcess(cmd, 127, "", "not found")
+    try:
+        out, err = child.communicate(input_text, timeout=timeout)
     except subprocess.TimeoutExpired:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        child.communicate()
         if check:
             raise Fatal("command timed out after %ss: %s" % (timeout, " ".join(cmd)))
         return subprocess.CompletedProcess(cmd, 124, "", "timeout")
+    proc = subprocess.CompletedProcess(cmd, child.returncode, out or "", err or "")
     if proc.returncode != 0:
         Output._log_file("CMD", "exit %d: %s :: %s" % (proc.returncode, " ".join(cmd),
                                                        (proc.stderr or "").strip()[-2000:]))
@@ -201,13 +218,17 @@ def write_file(path: str, content, mode: int = 0o644, owner: str | None = None,
     """Atomically write ``content`` (str or bytes); return True if it changed."""
     data = content.encode("utf-8") if isinstance(content, str) else content
     try:
-        with open(path, "rb") as fh:
-            unchanged = fh.read() == data
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as fh:
+            unchanged = fh.read(len(data) + 1) == data
     except OSError:
         unchanged = False
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = "%s.onionlab-tmp" % path
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, mode)
+    # Unpredictable name, created exclusively (O_EXCL): no pre-planted file
+    # or hard link can be written through, even in a directory another
+    # account can write to.
+    fd, tmp = tempfile.mkstemp(prefix=".%s." % os.path.basename(path),
+                               dir=os.path.dirname(path))
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)

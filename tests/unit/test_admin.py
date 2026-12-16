@@ -5,6 +5,7 @@ import ipaddress
 import os
 import sys
 import tempfile
+import threading
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -189,7 +190,18 @@ class SshKeyTests(unittest.TestCase):
         user = types.SimpleNamespace(pw_name="alice", pw_dir="/", pw_uid=5001, pw_gid=5001,
                                      pw_shell="/bin/bash")
         self.assertFalse(host.account_can_log_in(user, {"allowusers": ["bob carol@10.*"]}))
-        self.assertTrue(host.account_can_log_in(user, {"allowusers": ["bob alice@10.*"]}))
+        self.assertTrue(host.account_can_log_in(user, {"allowusers": ["bob alice"]}))
+        orig = host._ssh_connection
+        try:
+            # alice@10.* proves access only from a 10.x client address
+            host._ssh_connection = lambda: None
+            self.assertFalse(host.account_can_log_in(user, {"allowusers": ["alice@10.*"]}))
+            host._ssh_connection = lambda: ("10.1.2.3", 22)
+            self.assertTrue(host.account_can_log_in(user, {"allowusers": ["alice@10.*"]}))
+            host._ssh_connection = lambda: ("192.0.2.9", 22)
+            self.assertFalse(host.account_can_log_in(user, {"allowusers": ["alice@10.*"]}))
+        finally:
+            host._ssh_connection = orig
         self.assertFalse(host.account_can_log_in(user, {"denyusers": ["al*"]}))
 
     def test_keys_command_means_unknown(self):
@@ -588,6 +600,54 @@ class PersistOverridesTest(unittest.TestCase):
             self.assertEqual(again.parser.get("host", "time_sync"), "no")
         finally:
             os.unlink(fh.name)
+
+
+
+
+class Round3SshKeyTests(unittest.TestCase):
+    KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDxW9iW3gZyD6yQm1o0b2Pp5mQ8hV0w1x2y3z4A5B6C7"
+    RSA = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC" + "x" * 60
+
+    def test_expiring_and_unaccepted_keys_do_not_count(self):
+        import types
+        with tempfile.TemporaryDirectory() as tmp:
+            os.chmod(tmp, 0o700)
+            os.makedirs(os.path.join(tmp, ".ssh"), 0o700)
+            path = os.path.join(tmp, ".ssh", "authorized_keys")
+            with open(path, "w") as fh:
+                fh.write('expiry-time="20990101" %s\n%s\n' % (self.KEY, self.RSA))
+            os.chmod(path, 0o600)
+            pw = types.SimpleNamespace(pw_name="a", pw_dir=tmp, pw_uid=os.getuid(),
+                                       pw_gid=os.getgid(), pw_shell="/bin/bash")
+            conf = {"authorizedkeysfile": [".ssh/authorized_keys"], "strictmodes": ["yes"]}
+            self.assertEqual(host.login_keys(pw, conf), [self.RSA.rsplit(" ", 0)[0]])
+            conf["pubkeyacceptedalgorithms"] = ["ssh-ed25519,ecdsa-sha2-nistp256"]
+            self.assertEqual(host.login_keys(pw, conf), [])
+
+
+
+
+class ControlBoundsTests(unittest.TestCase):
+    def test_oversized_line_and_reply_refused(self):
+        from onionlab_admin import torctl
+        import socket as _s
+        a, b = _s.socketpair()
+        try:
+            c = TorControl.__new__(TorControl)
+            c.sock, c.timeout, c._buf, c._events, c._reply_deadline = a, 2.0, bytearray(), [], None
+            threading.Thread(target=lambda: b.sendall(b"x" * (torctl.MAX_LINE + 10)),
+                             daemon=True).start()
+            with self.assertRaises(torctl.ControlError):
+                c._readline()
+            c._buf = bytearray()
+            sender = threading.Thread(target=lambda: b.sendall(
+                (b"250-" + b"y" * 60000 + b"\r\n") * 80), daemon=True)
+            sender.start()
+            with self.assertRaises(torctl.ControlError):
+                c._reply()
+        finally:
+            a.close()
+            b.close()
 
 
 if __name__ == "__main__":

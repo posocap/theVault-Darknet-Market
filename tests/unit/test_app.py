@@ -620,5 +620,35 @@ class PngDecoderSafetyTests(unittest.TestCase):
                     OpenCircleCaptcha(bad, d)
 
 
+
+
+class Round3ResponseTests(unittest.TestCase):
+    def _serve(self, app):
+        from onionlab_app.server import Limits, Server
+        srv = Server(app, limits=Limits(max_response_bytes=1000))
+        a, b = socket.socketpair()
+        try:
+            srv._run_app(a, {"REQUEST_METHOD": "GET"}, "GET")
+            a.close()
+            return b.recv(65536)
+        finally:
+            b.close()
+
+    def test_write_callable_is_capped(self):
+        def app(environ, start_response):
+            write = start_response("200 OK", [("Content-Type", "text/plain")])
+            write(b"x" * 2000)
+            return []
+        self.assertTrue(self._serve(app).startswith(b"HTTP/1.1 500"))
+
+    def test_header_injection_refused(self):
+        def app(environ, start_response):
+            start_response("200 OK", [("X-A", "1\r\nSet-Cookie: evil=1")])
+            return [b"hi"]
+        reply = self._serve(app)
+        self.assertTrue(reply.startswith(b"HTTP/1.1 500"))
+        self.assertNotIn(b"evil", reply)
+
+
 if __name__ == "__main__":
     unittest.main()

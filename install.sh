@@ -8,6 +8,8 @@
 # Usage: sudo ./install.sh [options]      (see: ./install.sh --help)
 
 set -eu
+# A fixed search path: nothing from the caller's environment chooses binaries.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH
 
 REPO=$(cd "$(dirname "$0")" && pwd)
 
@@ -44,16 +46,33 @@ verify_bundle() {
   b=$1
   command -v ssh-keygen >/dev/null 2>&1 || die "ssh-keygen is needed to verify the bundle"
   [ -f "$b/SHA256SUMS.sig" ] || die "the offline bundle is not signed; rebuild it with your SSH key"
-  allowed=$(mktemp)
-  for f in /root/.ssh/authorized_keys ${SUDO_USER:+$(getent passwd "$SUDO_USER" | cut -d: -f6)/.ssh/authorized_keys}; do
-    [ -r "$f" ] || continue
-    # Same rules as the Python verifier: no comments, CA lines, or keys
-    # restricted to a forced command or source address.
-    grep -vE '^[[:space:]]*#' "$f" | grep -vE '(cert-authority|command=|from=)' \
-      | grep -oE '(ssh-(ed25519|rsa)|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com) [A-Za-z0-9+/]{60,}=*' \
-      | sed 's/^/admin namespaces="package-bundle" /' >> "$allowed"
+  # Signers: a strict SUBSET of what the Python verifier accepts, so this
+  # early check can never trust a key the full check would refuse: root's
+  # keys only, only when sshd lets root in with a key, plain key lines only
+  # (no options), keys file and directories passing sshd's StrictModes.
+  command -v sshd >/dev/null 2>&1 || die "sshd is needed to decide whose keys may sign the bundle"
+  mkdir -p /run/sshd 2>/dev/null || true
+  conf=$(sshd -T 2>/dev/null) || die "cannot read the sshd configuration"
+  get() { printf '%s\n' "$conf" | awk -v k="$1" '$1==k {sub($1" ", ""); print; exit}'; }
+  case "$(get permitrootlogin)" in yes|prohibit-password|without-password) ;; *)
+    die "Python 3 is missing and root cannot log in with a key here: install python3 first" ;; esac
+  [ "$(get authorizedkeyscommand)" = none ] || [ -z "$(get authorizedkeyscommand)" ] \
+    || die "Python 3 is missing and keys come from AuthorizedKeysCommand: install python3 first"
+  au=$(get allowusers); [ -z "$au" ] || printf '%s\n' $au | grep -qx 'root' \
+    || die "Python 3 is missing and root is not in AllowUsers: install python3 first"
+  if [ "$(get usepam)" != yes ] && grep -q '^root:!' /etc/shadow 2>/dev/null; then
+    die "Python 3 is missing and root is locked: install python3 first"
+  fi
+  f=/root/.ssh/authorized_keys
+  for p in "$f" /root/.ssh /root; do
+    [ -e "$p" ] || die "no $f to verify the bundle against"
+    [ "$(stat -c %u "$p")" = 0 ] || die "$p is not owned by root (sshd would ignore the keys)"
+    case "$(stat -c %a "$p")" in *[2367]?|*[2367]) die "$p is group/world writable (sshd would ignore the keys)" ;; esac
   done
-  [ -s "$allowed" ] || { rm -f "$allowed"; die "no administrator SSH key to verify the bundle against"; }
+  allowed=$(mktemp)
+  grep -E '^(ssh-(ed25519|rsa)|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com) [A-Za-z0-9+/]{60,}=*' "$f" \
+    | awk '{print "admin namespaces=\"package-bundle\" " $1 " " $2}' > "$allowed"
+  [ -s "$allowed" ] || { rm -f "$allowed"; die "no plain root SSH key to verify the bundle against"; }
   ssh-keygen -Y verify -f "$allowed" -I admin -n package-bundle -s "$b/SHA256SUMS.sig" \
     < "$b/SHA256SUMS" >/dev/null 2>&1 || { rm -f "$allowed"; die "the offline bundle's signature does not match any administrator key"; }
   rm -f "$allowed"
@@ -78,7 +97,14 @@ verify_bundle() {
   bid=$(sed -n 's/^ *"id": "\(.*\)",*$/\1/p' "$b/manifest.json" | head -1)
   bver=$(sed -n 's/^ *"version": "\(.*\)",*$/\1/p' "$b/manifest.json" | head -1)
   [ "$bid" = "$ID" ] || die "the offline bundle is for $bid, this system is $ID"
-  case "$VERSION_ID" in "$bver"|"$bver".*) ;; *) die "the offline bundle is for $bid $bver, this system is $ID $VERSION_ID" ;; esac
+  # Same rule as the Python verifier: exact version, except RHEL-family minor
+  # releases (which share one repository per major version).
+  if [ "$VERSION_ID" != "$bver" ]; then
+    case "$ID" in rhel|centos|rocky|almalinux|ol) [ "${VERSION_ID%%.*}" = "$bver" ] || ok_v=no ;; *) ok_v=no ;; esac
+  fi
+  [ "${ok_v:-yes}" = yes ] || die "the offline bundle is for $bid $bver, this system is $ID $VERSION_ID"
+  now=$(date +%s)
+  [ "$created" -le $((now + 86400)) ] || die "the offline bundle claims to be from the future; rebuild it"
 }
 
 install_python() {

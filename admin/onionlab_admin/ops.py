@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import json
 import os
+import pwd
 import re
 import sys
 import time
@@ -216,26 +217,31 @@ def check(args) -> int:
     tor_unit, app_unit = _unit(services, UNIT_TOR), _unit(services, UNIT_APP)
 
 
-    # firewall first, always (even while an update holds the lock): another
-    # tool may have flushed or altered the ruleset. Restored with the SSH
-    # ports in use NOW, so a changed SSH port is never locked out.
-    if state.get("firewall") == "applied" and not host.firewall_intact(state):
-        problems.append("firewall rules missing or altered")
-        if args.heal and host.nft_binary():
-            warn("restoring the firewall rules")
-            try:
-                host.apply_firewall(services, host.ssh_ports(), settings.allow_ports, state)
-            except (Fatal, OSError) as exc:
-                warn("could not restore the firewall: %s" % exc)
-            if host.firewall_intact(state):
-                problems.pop()
-                save_state(state)
-
+    # Every repair runs under the global lock with state re-read inside it,
+    # so a repair can never race an install, update or uninstall (and, say,
+    # put back a firewall that uninstall just removed). If the lock is busy,
+    # this run only reports; the next run (minutes later) repairs.
     held_ctx = exclusive(wait=False) if args.heal else contextlib.nullcontext(True)
     with held_ctx as held:
         if not held:
-            problems.append("repairs skipped: another onionlab operation is running")
+            problems.append("repairs postponed: another onionlab operation is running")
             args = argparse.Namespace(**dict(vars(args), heal=False))
+        state = load_state()
+        if not state.get("install_complete"):
+            return 0                 # uninstalled or reinstalling meanwhile
+        # Firewall: another tool may have flushed or altered the ruleset.
+        # Restored with the SSH ports in use NOW (a changed port stays open).
+        if state.get("firewall") == "applied" and not host.firewall_intact(state):
+            problems.append("firewall rules missing or altered")
+            if args.heal and host.nft_binary():
+                warn("restoring the firewall rules")
+                try:
+                    host.apply_firewall(services, host.ssh_ports(), settings.allow_ports, state)
+                except (Fatal, OSError) as exc:
+                    warn("could not restore the firewall: %s" % exc)
+                if host.firewall_intact(state):
+                    problems.pop()
+                    save_state(state)
         _check_services(args, services, settings, state, wd, now, problems, tor_unit, app_unit)
     os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
     write_file(WATCHDOG_STATE_PATH, json.dumps(wd) + "\n", 0o600)
@@ -407,10 +413,19 @@ def client_auth(args) -> int:
         if len(clients) == 1 and not args.yes:
             raise Fatal("removing the last client makes the service PUBLIC (reachable by anyone "
                         "with the address). Re-run with --yes to confirm.")
+        previous_mode = tor.access_mode()
         tor.remove_client(args.name)
         if len(clients) == 1:
             tor.set_access_mode("public")     # confirmed above with --yes
-        _apply_client_change(services)
+        try:
+            _apply_client_change(services)
+        except Fatal:
+            # All or nothing: put the client (and the mode) back.
+            tor.write_client(args.name, clients[args.name])
+            if previous_mode:
+                tor.set_access_mode(previous_mode)
+            services.reload(_unit(services, UNIT_TOR))
+            raise
         ok("client %r removed" % args.name)
         return 0
     raise Fatal("unknown action")
@@ -444,7 +459,13 @@ def identity_cmd(args) -> int:
     tor_unit = _unit(services, UNIT_TOR)
     services.stop(tor_unit)
     backup = identity.backup_current()
-    identity.install_identity(new)
+    try:
+        identity.install_identity(new)
+    except (Fatal, OSError):
+        if backup:      # a half-written key must never stay: put the old one back
+            identity.install_identity(identity.read_identity(backup))
+        services.start(tor_unit)
+        raise
     services.start(tor_unit)
     deadline = time.monotonic() + 600
     try:
@@ -511,6 +532,13 @@ def update(args) -> int:
         # Never update in the middle of (or after a failed) install: the
         # direct updaters may not be off yet, and the bridges not chosen.
         raise Fatal("the installation is not complete; re-run install.sh first")
+    direct = [what for what, on in (("[tor] bridges = none", settings.bridges_mode == "none"),
+                                    ("[host] updates_via_tor = no",
+                                     not settings.host("updates_via_tor"))) if on]
+    if direct and not state.get("allow_direct"):
+        raise Fatal("%s would make this update connect directly, which was not accepted at "
+                    "install; re-run install.sh with --allow-direct to accept it"
+                    % " and ".join(direct))
     services = Services()
     distro = Distro()
     pk = Packages(distro, state)
@@ -706,6 +734,18 @@ def uninstall(args) -> int:
         left += [u for u in SYSTEMD_UNITS if os.path.lexists("/etc/systemd/system/" + u)]
     if host.firewall_loaded():
         left.append("firewall table inet onionlab")
+    if host.nft_binary() and run([host.nft_binary(), "list", "table", "inet",
+                                  "onionlab_update_guard"], check=False).returncode == 0:
+        left.append("update guard table")
+    for name in state.get("users_created", []):
+        try:
+            pwd.getpwnam(name)
+            left.append("user " + name)
+        except KeyError:
+            pass
+    for pid, _user, cmd in host.other_tor_processes():
+        if "/etc/onionlab/torrc" in cmd or UPDATE_DIR in cmd:
+            left.append("tor process %d" % pid)
     from . import hardening
     left += [p for p in (hardening.SYSCTL_PATH, hardening.COREDUMP_PATH, hardening.JOURNALD_PATH)
              if os.path.lexists(p)]

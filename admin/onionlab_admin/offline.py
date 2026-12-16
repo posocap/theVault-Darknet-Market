@@ -120,6 +120,9 @@ class Bundle:
                 if name in names and rel not in m["files"] and rel not in TOP_FILES:
                     raise Fatal("package bundle contains an unlisted file: %s" % rel)
         self.created = m["created"]
+        if self.created > time.time() + 86400:
+            raise Fatal("the package bundle claims to be from the future; rebuild it (and check "
+                        "the clock of the computer that built it)")
         self.age_days = (time.time() - self.created) / 86400
         self.family = m["family"]
         self.pkgdir = os.path.join(path, "pkgs")

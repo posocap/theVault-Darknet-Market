@@ -1,6 +1,7 @@
 """Hardened minimal HTTP/1.1 server for a WSGI application.
 
-Built for one job: sit on 127.0.0.1 behind a Tor onion service. It is not a
+Built for one job: sit behind a Tor onion service on a Unix socket only tor
+can open (a loopback TCP port is used only for local previews). It is not a
 general-purpose web server; if you outgrow it, run your WSGI app under a
 production server (e.g. gunicorn) instead — see README "Customizing".
 
@@ -442,12 +443,19 @@ class Server:
                 raise exc_info[1].with_traceback(exc_info[2])
             state["status"] = status
             state["headers"] = response_headers
-            return lambda data: state.setdefault("written", []).append(data)
+
+            def write(data):
+                state["size"] = state.get("size", 0) + len(data)
+                if state["size"] > self.limits.max_response_bytes:
+                    raise RuntimeError("response larger than %d bytes"
+                                       % self.limits.max_response_bytes)
+                state.setdefault("written", []).append(bytes(data))
+            return write
 
         try:
             result = self.app(environ, start_response)
             try:
-                chunks, total = list(state.get("written", [])), 0
+                chunks, total = list(state.get("written", [])), state.get("size", 0)
                 for chunk in result:
                     chunks.append(bytes(chunk))
                     total += len(chunks[-1])
@@ -466,6 +474,13 @@ class Server:
         body = b"".join(chunks)
         headers = [(k, v) for k, v in state["headers"]
                    if k.lower() not in STRIPPED_RESPONSE_HEADERS]
+        if any(_bad_header(k) or _bad_header(v) for k, v in headers) or \
+                _bad_header(str(state["status"])):
+            # A line break in a header would let the app (or data it echoes)
+            # inject headers or a second response.
+            sys.stderr.write("application error: line break in a response header\n")
+            self._send_error(conn, 500, method)
+            return
         state["sent"] = True
         self._write(conn, state["status"], headers, body, method)
 
@@ -474,7 +489,10 @@ class Server:
         body = ("%d %s\n" % (status, phrase)).encode()
         headers = [("Content-Type", "text/plain; charset=utf-8"),
                    ("Cache-Control", "no-store"),
-                   ("X-Content-Type-Options", "nosniff")]
+                   ("X-Content-Type-Options", "nosniff"),
+                   ("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'"),
+                   ("Referrer-Policy", "no-referrer"),
+                   ("X-Frame-Options", "DENY")]
         if status == 429:
             headers.append(("Retry-After", "5"))
         self._write(conn, "%d %s" % (status, phrase), headers, body, method)
@@ -492,6 +510,10 @@ class Server:
             conn.sendall(payload)
         except OSError:
             pass
+
+
+def _bad_header(text) -> bool:
+    return any(ch in str(text) for ch in "\r\n\0")
 
 
 def _close(conn: socket.socket) -> None:

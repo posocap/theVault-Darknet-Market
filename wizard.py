@@ -229,12 +229,12 @@ def interactive() -> int:
     text = set_value(text, "host", "auto_updates",
                      "yes" if yes("  Daily automatic tor + security updates?") else "no")
     bridges = choose("\nHide that the server uses Tor from its hosting network (bridges)?", [
-        ("none", "connect to Tor directly (simplest, most robust)"),
-        ("auto", "fetch obfs4/webtunnel bridges automatically at install"),
-        ("manual", "paste bridge lines you obtained yourself (most discreet)"),
+        ("auto", "use bridges (from the offline bundle) - recommended"),
+        ("manual", "paste bridge lines you obtained yourself"),
+        ("none", "connect to Tor directly (the provider sees Tor; needs --allow-direct)"),
     ])
-    text = set_value(text, "tor", "bridges", {1: "none", 2: "auto", 3: "manual"}[bridges])
-    if bridges == 3:
+    text = set_value(text, "tor", "bridges", {1: "auto", 2: "manual", 3: "none"}[bridges])
+    if bridges == 2:
         print("  Paste bridge lines (obfs4/webtunnel), empty line to finish:")
         lines = []
         while True:

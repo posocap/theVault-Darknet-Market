@@ -142,15 +142,29 @@ for p in $REAL; do
   cp "$f" /out/pkgs/
 done
 cd /out/pkgs && apt-ftparchive packages . > Packages
-# Proof: everything needed installs from the bundle ALONE (no other source).
-mkdir -p /tmp/proof/lists/partial /tmp/proof/parts
-echo "deb [trusted=yes] file:/out/pkgs ./" > /tmp/proof/parts/b.list
-PROOF="-o Dir::Etc::SourceList=/dev/null -o Dir::Etc::SourceParts=/tmp/proof/parts -o Dir::State::Lists=/tmp/proof/lists -o APT::Sandbox::User=root"
-apt-get -q $PROOF update >/dev/null
-apt-get -q -s $PROOF install --no-install-recommends $NEED >/tmp/proof/out 2>&1 \
-  || { cat /tmp/proof/out >&2; echo "the bundle cannot install its packages on its own" >&2; exit 1; }
 echo "$NEED" > /out/meta/top.txt
 echo "$ARCH" > /out/meta/arch
+"""
+
+# Run in a FRESH container of the target with no network and only the
+# bundle: proves the packages install from the bundle alone.
+DEB_PROOF = r"""
+set -eu
+mkdir -p /tmp/p/lists/partial /tmp/p/parts
+echo "deb [trusted=yes] file:/b/pkgs ./" > /tmp/p/parts/b.list
+O="-o Dir::Etc::SourceList=/dev/null -o Dir::Etc::SourceParts=/tmp/p/parts -o Dir::State::Lists=/tmp/p/lists -o APT::Sandbox::User=root"
+apt-get -q $O update >/dev/null
+apt-get -q -s $O install --no-install-recommends $(cat /b/meta/top.txt)
+"""
+
+RPM_PROOF = r"""
+set -eu
+KEYS=$(for k in /b/meta/keys/*; do [ -f "$k" ] && printf 'file://%s ' "$k"; done)
+[ -n "$KEYS" ] || { echo "no distribution signing keys in the bundle" >&2; exit 1; }
+mkdir -p /tmp/p
+printf '[b]\nname=b\nbaseurl=file:///b/pkgs\ngpgcheck=1\ngpgkey=%s\n' "$KEYS" > /tmp/p/b.repo
+dnf -y -q --setopt=reposdir=/tmp/p --setopt=install_weak_deps=False --noplugins \
+  --setopt=tsflags=test install $(cat /b/meta/top.txt)
 """
 
 RPM_SCRIPT = r"""
@@ -185,12 +199,6 @@ while read -r f; do
   cp "/work/all/$f" /out/pkgs/
 done < /work/need.txt
 createrepo_c -q /out/pkgs
-# Proof: everything needed installs from the bundle ALONE (test transaction).
-mkdir -p /tmp/proof
-printf '[b]\nname=b\nbaseurl=file:///out/pkgs\ngpgcheck=0\n' > /tmp/proof/b.repo
-dnf -y -q --setopt=reposdir=/tmp/proof --setopt=install_weak_deps=False --noplugins \
-  --setopt=tsflags=test install $NEED >/tmp/proof/out 2>&1 \
-  || { cat /tmp/proof/out >&2; echo "the bundle cannot install its packages on its own" >&2; exit 1; }
 mkdir -p /out/meta/keys && cp /etc/pki/rpm-gpg/RPM-GPG-KEY-* /out/meta/keys/ 2>/dev/null || true
 echo "$NEED" > /out/meta/top.txt
 uname -m > /out/meta/arch
@@ -256,30 +264,33 @@ def pull(eng: str, image: str, proxy: str) -> str:
         die("could not pull %s" % image)
     out = subprocess.run([eng, "image", "inspect", "--format", "{{.Digest}}", image],
                          capture_output=True, text=True).stdout.strip()
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", out):
+        die("could not determine the digest of %s" % image)
     return out
 
 
 def moat(transports: list, proxy: str) -> list:
-    """Bridge lines for every transport, together and one by one."""
-    out = []
-    for body in [{"transports": transports}] + [{"transports": [t]} for t in transports]:
-        for url in (MOAT, MOAT_DEFAULTS):
-            cmd = ["curl", "-fsS", "--max-time", "60", "-X", "POST",
-                   "-H", "Content-Type: application/vnd.api+json",
-                   "--data-binary", json.dumps(body), url]
-            if proxy:
-                cmd[1:1] = ["--proxy", proxy]
-            try:
-                data = json.loads(subprocess.run(cmd, capture_output=True, check=True,
-                                                 text=True).stdout)
-            except (subprocess.CalledProcessError, ValueError, FileNotFoundError):
-                continue
-            lines = [l for s in data.get("settings") or []
-                     for l in (s.get("bridges") or {}).get("bridge_strings") or []]
-            out.extend(l for l in lines if l not in out and bridgelib.parse_line(l))
-            if lines:
-                break
-    return out
+    """Bridge lines for the given transports: one request, plus one to the
+    defaults endpoint only if the first returns none."""
+    body = {"transports": transports}
+    for url in (MOAT, MOAT_DEFAULTS):
+        cmd = ["curl", "-fsS", "--max-time", "60", "-X", "POST",
+               "-A", "Mozilla/5.0 (Windows NT 10.0; rv:128.0) Gecko/20100101 Firefox/128.0",
+               "-H", "Content-Type: application/vnd.api+json",
+               "--data-binary", json.dumps(body), url]
+        if proxy:
+            cmd[1:1] = ["--proxy", proxy]
+        try:
+            data = json.loads(subprocess.run(cmd, capture_output=True, check=True,
+                                             text=True).stdout)
+        except (subprocess.CalledProcessError, ValueError, FileNotFoundError):
+            continue
+        lines = [l for s in data.get("settings") or []
+                 for l in (s.get("bridges") or {}).get("bridge_strings") or []]
+        lines = list(dict.fromkeys(l for l in lines if bridgelib.parse_line(l)))
+        if lines:
+            return lines
+    return []
 
 
 def sha256(path: str) -> str:
@@ -309,6 +320,8 @@ def build(target: str, arch: str, proxy: str, decoys: bool, tor_repo: bool, out:
     if not sign_key:
         die("no SSH key to sign the bundle with (~/.ssh/id_ed25519 etc.); pass --sign-key. "
             "The server only accepts a bundle signed by a key in its authorized_keys.")
+    if os.path.islink(out) or os.path.islink(os.path.join(out, "manifest.json")):
+        die("%s is a symlink; refusing to replace it" % out)
     if os.path.exists(out) and not os.path.isfile(os.path.join(out, "manifest.json")):
         die("%s exists and is not a bundle; refusing to replace it" % out)
     rng = secrets.SystemRandom()
@@ -319,8 +332,7 @@ def build(target: str, arch: str, proxy: str, decoys: bool, tor_repo: bool, out:
     print("target %s (%s), image %s" % (target, arch, image))
     print("downloads via %s" % (proxy or "DIRECT (no local Tor found: your network sees the "
                                 "package names; run Tor or pass --proxy)"))
-    work = tempfile.mkdtemp(prefix="onionlab-bundle-")
-    os.chmod(work, 0o755)
+    work = tempfile.mkdtemp(prefix="bundle-")   # 0700: spare bridges, unsigned files
     script = DEB_SCRIPT if family == "deb" else RPM_SCRIPT
     digest = pull(eng, image, proxy)
     cmd = [eng, "run", "--rm", "--platform", "linux/" + arch, "-v", work + ":/out:Z",
@@ -339,6 +351,15 @@ def build(target: str, arch: str, proxy: str, decoys: bool, tor_repo: bool, out:
     if subprocess.run(cmd).returncode != 0:
         shutil.rmtree(work, ignore_errors=True)
         die("package download failed (see messages above)")
+    proof = subprocess.run([eng, "run", "--rm", "--network", "none", "--platform", "linux/" + arch,
+                            "-v", work + ":/b:ro,Z", image, "sh", "-c",
+                            DEB_PROOF if family == "deb" else RPM_PROOF],
+                           capture_output=True, text=True)
+    if proof.returncode != 0:
+        shutil.rmtree(work, ignore_errors=True)
+        sys.stderr.write(proof.stdout[-3000:] + proof.stderr[-3000:])
+        die("the bundle cannot install its packages on its own in a fresh %s (above)" % target)
+    print("checked: a fresh %s with no network installs everything from the bundle" % target)
 
     top = open(os.path.join(work, "meta", "top.txt")).read().split()
     transports = [t for t, pkgs in (("obfs4", ("lyrebird", "obfs4proxy", "obfs4")),

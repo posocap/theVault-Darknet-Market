@@ -16,6 +16,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import os
+import secrets
 import shutil
 import stat
 import time
@@ -139,11 +140,10 @@ def backup_current() -> str | None:
     recent backup is kept (each one is a secret key on disk)."""
     if not os.path.exists(os.path.join(HS_DIR, "hs_ed25519_secret_key")):
         return None
-    dest = os.path.join(STATE_DIR, "identity-backup-" + time.strftime("%Y%m%d-%H%M%S"))
     ensure_dir(STATE_DIR, 0o700)
-    for old in os.listdir(STATE_DIR):
-        if old.startswith("identity-backup-"):
-            shutil.rmtree(os.path.join(STATE_DIR, old), ignore_errors=True)
+    older = [n for n in os.listdir(STATE_DIR) if n.startswith("identity-backup-")]
+    dest = os.path.join(STATE_DIR, "identity-backup-%s-%s"
+                        % (time.strftime("%Y%m%d-%H%M%S"), secrets.token_hex(3)))
     os.makedirs(dest, mode=0o700)
     for name in KEY_FILES + ("hostname",):
         src = os.path.join(HS_DIR, name)
@@ -151,6 +151,9 @@ def backup_current() -> str | None:
             shutil.copy2(src, os.path.join(dest, name))
             os.chown(os.path.join(dest, name), 0, 0)
             os.chmod(os.path.join(dest, name), 0o600)
+    # Older backups go only once the new one is complete.
+    for old in older:
+        shutil.rmtree(os.path.join(STATE_DIR, old), ignore_errors=True)
     return dest
 
 

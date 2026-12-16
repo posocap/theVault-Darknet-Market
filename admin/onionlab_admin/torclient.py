@@ -30,7 +30,7 @@ import subprocess
 import time
 
 from . import bridges as bridgelib
-from .common import (UPDATE_DIR, UPDATE_USER, Fatal, ensure_dir, info, run, which,
+from .common import (UPDATE_DIR, UPDATE_USER, Fatal, ensure_dir, info, run, warn, which,
                      write_file)
 from .torctl import ControlError, TorControl
 
@@ -178,13 +178,23 @@ def tor_proxy(tor_bin: str, bridge_lines: list, systemd: bool = True):
         info("update tor client ready; package downloads go through Tor")
         yield ("socks5h://127.0.0.1:%d" % socks, "http://127.0.0.1:%d" % http)
     finally:
+        stopped = True
         if proc is not None:
             proc.terminate()
             try:
                 proc.wait(timeout=30)
             except subprocess.TimeoutExpired:
                 proc.kill()
-                proc.wait()
+                try:
+                    proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    stopped = False
         elif use_unit:
             run(["systemctl", "stop", UNIT + ".service"], check=False)
-        unguard()                      # only after tor is gone
+            stopped = run(["systemctl", "is-active", "--quiet", UNIT + ".service"],
+                          check=False).returncode != 0
+        if stopped:
+            unguard()                  # only once tor is really gone
+        else:
+            # Never expose a live proxy: keep the restriction in place.
+            warn("the update tor client did not stop; its ports stay restricted to root")
