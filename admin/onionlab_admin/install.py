@@ -156,12 +156,14 @@ def _render(name: str, values: dict) -> str:
     return text
 
 
-def _install_units(services: Services, tor_bin: str, auto_updates: bool) -> bool:
+def _install_units(services: Services, tor_bin: str, auto_updates: bool,
+                   firewall: bool = True) -> bool:
     """Write service definitions; return True if any changed."""
     nft = host.nft_binary() or "/usr/sbin/nft"
     notify = tor.has_systemd_notify(tor_bin)
     values = {
         "TOR": tor_bin, "PYTHON": sys.executable, "NFT": nft,
+        "APP_NEED_FIREWALL": "need onionlab-firewall" if firewall else "# (firewall disabled)",
         "TOR_SERVICE_TYPE": "notify" if notify else "simple",
         "TOR_NOTIFY_LINES": "NotifyAccess=main\nWatchdogSec=1min" if notify else "",
     }
@@ -507,8 +509,15 @@ def install(args) -> int:
                                          services.kind))
     # --identity wins; otherwise [tor] identity (relative to the repository).
     key_dir = args.identity or settings.parser.get("tor", "identity").strip()
-    if key_dir and not os.path.isabs(key_dir) and not args.identity:
+    from_config = bool(key_dir) and not args.identity
+    if from_config and not os.path.isabs(key_dir):
         key_dir = os.path.join(repo, key_dir)
+    if from_config and not os.path.exists(key_dir) and \
+            os.path.exists(os.path.join(HS_DIR, "hs_ed25519_secret_key")):
+        # Removed from this copy after an earlier install (see below):
+        # the installed address stays.
+        info("[tor] identity folder not present here; keeping the installed address")
+        key_dir, from_config = "", False
     new_identity = identity.read_identity(os.path.abspath(key_dir)) if key_dir else None
     ssh = preflight(settings, services, state, args)
     if args.stop_system_tor:
@@ -645,7 +654,8 @@ def install(args) -> int:
                     "has no client authorization files. If it is meant to be PUBLIC, re-run "
                     "with --public; if private, restore its client files first.")
     tor.verify_clients_loadable(tor_bin)   # fail closed, before anything is published
-    units_changed = _install_units(services, tor_bin, settings.host("auto_updates"))
+    units_changed = _install_units(services, tor_bin, settings.host("auto_updates"),
+                                   state.get("firewall") == "applied")
     _container_sandbox_compat(services, state)
     save_state(state)
 
@@ -735,10 +745,20 @@ def install(args) -> int:
         _ensure_openrc_cron(services, state)
 
     if accepted_bundle is not None:
-        state["bundle_created"] = max(accepted_bundle, state.get("bundle_created", 0))
+        # Never record a time in the future (a slightly fast clock on the
+        # builder must not lock out later bundles).
+        state["bundle_created"] = max(min(accepted_bundle, int(time.time())),
+                                      state.get("bundle_created", 0))
     # Consent to direct traffic is recorded, so later runs (daily updates)
     # can tell an accepted setting from a config edited after the fact.
     state["allow_direct"] = bool(args.allow_direct)
+    if from_config and new_identity and os.path.isdir(key_dir):
+        # The key now lives where tor keeps it; a second copy on this server
+        # would only be another place to steal it from. The original stays
+        # on the operator's computer.
+        shutil.rmtree(key_dir, ignore_errors=True)
+        info("removed the copy of the address key from %s (it is installed; keep your "
+             "original offline)" % os.path.relpath(key_dir, repo))
     state.update({"install_complete": True, "version": __version__,
                   "init": services.kind, "family": distro.family})
     save_state(state)

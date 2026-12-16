@@ -16,7 +16,7 @@ umask=077
 depend() {
   need net
   # On OpenRC the firewall is what keeps the app off the network.
-  need onionlab-firewall
+  @APP_NEED_FIREWALL@
   after onionlab-tor
 }
 

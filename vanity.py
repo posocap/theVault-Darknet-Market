@@ -55,7 +55,10 @@ cd mkp224o-*
 make -j"$(nproc)" >/dev/null
 # The generator and its library go to /bin2; the key is made later in a
 # separate container with no network at all.
-cp mkp224o /bin2/ && cp -L /usr/lib/*/libsodium.so.* /bin2/ 2>/dev/null || true
+cp mkp224o /bin2/
+found=no
+for lib in /usr/lib/*/libsodium.so.*; do [ -f "$lib" ] && cp -L "$lib" /bin2/ && found=yes; done
+[ "$found" = yes ] || { echo "libsodium not found in the build container" >&2; exit 1; }
 """
 
 GENERATE = r"""

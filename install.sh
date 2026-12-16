@@ -46,33 +46,75 @@ verify_bundle() {
   b=$1
   command -v ssh-keygen >/dev/null 2>&1 || die "ssh-keygen is needed to verify the bundle"
   [ -f "$b/SHA256SUMS.sig" ] || die "the offline bundle is not signed; rebuild it with your SSH key"
-  # Signers: a strict SUBSET of what the Python verifier accepts, so this
-  # early check can never trust a key the full check would refuse: root's
-  # keys only, only when sshd lets root in with a key, plain key lines only
-  # (no options), keys file and directories passing sshd's StrictModes.
+  # Signers: a strict SUBSET of what the Python verifier (and sshd) accept,
+  # so this early check can never trust a key the full check would refuse:
+  # root's keys only, judged by sshd's own settings for root (Match blocks
+  # included), plain key lines only (no options), files passing StrictModes,
+  # not revoked, and of a type sshd accepts.
   command -v sshd >/dev/null 2>&1 || die "sshd is needed to decide whose keys may sign the bundle"
   mkdir -p /run/sshd 2>/dev/null || true
-  conf=$(sshd -T 2>/dev/null) || die "cannot read the sshd configuration"
+  conf=$(sshd -T -C user=root,host=localhost,addr=127.0.0.1 2>/dev/null) \
+    || die "cannot read the sshd configuration"
   get() { printf '%s\n' "$conf" | awk -v k="$1" '$1==k {sub($1" ", ""); print; exit}'; }
+  nope() { die "Python 3 is missing and $1: install python3 first (or log in as root with a key)"; }
   case "$(get permitrootlogin)" in yes|prohibit-password|without-password) ;; *)
-    die "Python 3 is missing and root cannot log in with a key here: install python3 first" ;; esac
-  [ "$(get authorizedkeyscommand)" = none ] || [ -z "$(get authorizedkeyscommand)" ] \
-    || die "Python 3 is missing and keys come from AuthorizedKeysCommand: install python3 first"
-  au=$(get allowusers); [ -z "$au" ] || printf '%s\n' $au | grep -qx 'root' \
-    || die "Python 3 is missing and root is not in AllowUsers: install python3 first"
+    nope "root cannot log in with a key here" ;; esac
+  case "$(get authorizedkeyscommand)" in ""|none) ;; *) nope "keys come from AuthorizedKeysCommand" ;; esac
+  case "$(getent passwd root | cut -d: -f7)" in */nologin|*/false|"") nope "root has no login shell" ;; esac
   if [ "$(get usepam)" != yes ] && grep -q '^root:!' /etc/shadow 2>/dev/null; then
-    die "Python 3 is missing and root is locked: install python3 first"
+    nope "root is locked"
   fi
-  f=/root/.ssh/authorized_keys
-  for p in "$f" /root/.ssh /root; do
-    [ -e "$p" ] || die "no $f to verify the bundle against"
-    [ "$(stat -c %u "$p")" = 0 ] || die "$p is not owned by root (sshd would ignore the keys)"
-    case "$(stat -c %a "$p")" in *[2367]?|*[2367]) die "$p is group/world writable (sshd would ignore the keys)" ;; esac
-  done
+  rgroups=$(id -Gn root)
+  pmatch() { # $1 = name, rest = sshd patterns (user@host patterns never count)
+    n=$1; shift
+    for pat in "$@"; do case "$pat" in *@*) continue ;; esac; case "$n" in $pat) return 0 ;; esac; done
+    return 1
+  }
+  set -f
+  du=$(get denyusers); dg=$(get denygroups); au=$(get allowusers); ag=$(get allowgroups)
+  # shellcheck disable=SC2086
+  { [ -n "$du" ] && pmatch root $du; } && nope "root is in DenyUsers"
+  for g in $rgroups; do { [ -n "$dg" ] && pmatch "$g" $dg; } && nope "a root group is in DenyGroups"; done
+  # shellcheck disable=SC2086
+  if [ -n "$au" ] && ! pmatch root $au; then nope "root is not in AllowUsers"; fi
+  if [ -n "$ag" ]; then
+    okg=no; for g in $rgroups; do pmatch "$g" $ag && okg=yes; done
+    [ "$okg" = yes ] || nope "no root group is in AllowGroups"
+  fi
+  set +f
+  algos=$(get pubkeyacceptedalgorithms)
+  revoked=$(get revokedkeys)
   allowed=$(mktemp)
-  grep -E '^(ssh-(ed25519|rsa)|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com) [A-Za-z0-9+/]{60,}=*' "$f" \
-    | awk '{print "admin namespaces=\"package-bundle\" " $1 " " $2}' > "$allowed"
-  [ -s "$allowed" ] || { rm -f "$allowed"; die "no plain root SSH key to verify the bundle against"; }
+  for f in $(get authorizedkeysfile); do
+    f=$(printf '%s' "$f" | sed 's|%h|/root|g; s|%u|root|g; s|%%|%|g')
+    case "$f" in /*) ;; *) f="/root/$f" ;; esac
+    [ -f "$f" ] || continue
+    unsafe=no; p=$f
+    while :; do
+      [ "$(stat -c %u "$p")" = 0 ] || unsafe=yes
+      case "$(stat -c %a "$p")" in *[2367]?|*[2367]) unsafe=yes ;; esac
+      [ "$p" = /root ] || [ "$p" = / ] && break
+      p=$(dirname "$p")
+    done
+    [ "$unsafe" = no ] || continue          # sshd's StrictModes would ignore it
+    grep -E '^(ssh-(ed25519|rsa)|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com) [A-Za-z0-9+/]{60,}=*' "$f" \
+      | while read -r ktype kdata _rest; do
+          case ",$algos," in
+            ,,) ;;
+            *",$ktype,"*) ;;
+            *) [ "$ktype" = ssh-rsa ] && case ",$algos," in *,rsa-sha2-512,*|*,rsa-sha2-256,*) ;; *) continue ;; esac \
+               || continue ;;
+          esac
+          if [ -n "$revoked" ] && [ "$revoked" != none ]; then
+            [ -f "$revoked" ] || continue
+            t=$(mktemp); printf '%s %s\n' "$ktype" "$kdata" > "$t"
+            ssh-keygen -Q -f "$revoked" "$t" 2>/dev/null | grep -q ': ok$' || { rm -f "$t"; continue; }
+            rm -f "$t"
+          fi
+          printf 'admin namespaces="package-bundle" %s %s\n' "$ktype" "$kdata"
+        done >> "$allowed"
+  done
+  [ -s "$allowed" ] || { rm -f "$allowed"; die "no usable root SSH key to verify the bundle against"; }
   ssh-keygen -Y verify -f "$allowed" -I admin -n package-bundle -s "$b/SHA256SUMS.sig" \
     < "$b/SHA256SUMS" >/dev/null 2>&1 || { rm -f "$allowed"; die "the offline bundle's signature does not match any administrator key"; }
   rm -f "$allowed"

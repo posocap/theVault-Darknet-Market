@@ -352,10 +352,17 @@ def _apply_client_change(services: Services) -> None:
             raise Fatal("tor refused the change (client authorization check failed): %s" % exc)
 
     with TorControl() as ctl:
-        published = ctl.wait_for_upload(addr, time.monotonic() + 300, trigger=reload)
+        published = ctl.wait_for_upload(addr, time.monotonic() + 600, trigger=reload,
+                                        all_dirs=True)
+        uploaded, failed = ctl.upload_stats
     if not published:
-        raise Fatal("tor did not publish an updated descriptor within 5 minutes")
-    ok("updated descriptor published")
+        raise Fatal("tor did not publish an updated descriptor within 10 minutes")
+    ok("updated descriptor published to %d onion directories" % uploaded)
+    if failed:
+        warn("%d directories did not confirm the update; until their copy expires (at most a "
+             "few hours) they may still hand out the previous descriptor" % failed)
+    info("clients that already fetched the previous descriptor keep it until it expires "
+         "(at most a few hours): access changes are not instant in Tor")
 
 
 def client_auth(args) -> int:
@@ -490,6 +497,17 @@ def identity_cmd(args) -> int:
 
 # ======================================================================= update
 
+def _update_bridge_sets(settings, state) -> list:
+    """The bridge sets to try, in order: unused spares (keeps update traffic
+    off the service's entry points), then the service's own."""
+    first = _update_bridges(settings, state)
+    service = state.get("bridges", []) if settings.bridges_mode == "auto" else []
+    sets = [first]
+    if service and sorted(service) != sorted(first):
+        sets.append(service)
+    return sets
+
+
 def _update_bridges(settings, state) -> list:
     """Bridges for the update client: the configured lines in manual mode;
     in auto mode, spares from the bundle that the service is not using (so
@@ -557,13 +575,27 @@ def update(args) -> int:
                 # only systemd's network confinement could stop a direct fetch.
                 raise Fatal("updates through Tor are supported here only with apt or dnf, or "
                             "under systemd; update manually through Tor")
-            lines = _update_bridges(settings, state)
-            with tor_proxy(tor.tor_binary(), lines, services.kind == "systemd") as proxy:
-                pk = Packages(distro, state, proxy=proxy)
+            from .torclient import BootstrapFailed
+            sets = _update_bridge_sets(settings, state)
+            for n, lines in enumerate(sets):
+                last = n == len(sets) - 1
                 try:
-                    _apply_updates(pk, settings, args)
-                finally:
-                    pk.close()
+                    with tor_proxy(tor.tor_binary(), lines, services.kind == "systemd",
+                                   timeout=600 if last else 240) as proxy:
+                        pk = Packages(distro, state, proxy=proxy)
+                        try:
+                            _apply_updates(pk, settings, args)
+                        finally:
+                            pk.close()
+                    break
+                except BootstrapFailed as exc:
+                    if last:
+                        raise
+                    # Unused spares that do not connect are dropped; the
+                    # service's own (working) bridges are tried next.
+                    bridges.mark_bad(state, lines)
+                    save_state(state)
+                    warn("spare bridges did not connect (%s); trying the service's bridges" % exc)
         except Fatal as exc:
             # Never fall back to a direct connection.
             raise Fatal("updates skipped (they only run through Tor): %s" % exc)

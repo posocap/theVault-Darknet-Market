@@ -138,7 +138,10 @@ identity = identity/mysite….onion
 ```
 
 That folder **is** the address: whoever has it can run your site. It is
-never committed to git. Keep a copy offline. To check which address the
+never committed to git. Keep a copy offline. When you deploy, it travels
+with the folder; after a successful install the installer deletes the copy
+from the server's folder (tor keeps its own), and later installs keep the
+installed address. To check which address the
 config will use:
 
 ```sh
@@ -167,7 +170,7 @@ python3 wizard.py check      # prints "onion address: ..."
 ### Copy and install
 
 ```sh
-rsync -a ./ root@SERVER:onionlab/
+rsync -a --exclude .git --exclude .env --exclude "*.bak" ./ root@SERVER:onionlab/
 ssh root@SERVER
 cd onionlab && ./install.sh
 ```
@@ -184,7 +187,7 @@ Any change, small or large, works the same way:
 
 1. Change your copy on your computer (section 4).
 2. `python3 wizard.py check` and `python3 wizard.py preview`.
-3. `rsync -a ./ root@SERVER:onionlab/`
+3. `rsync -a --exclude .git --exclude .env --exclude "*.bak" ./ root@SERVER:onionlab/`
 4. On the server: `cd onionlab && ./install.sh`
 
 The address and the accounts database stay the same.
@@ -214,7 +217,7 @@ few months so its packages are fresh (the server refuses bundles older than
 | back up the address | `onionlab identity export /root/backup` (copy it off the server, keep it offline) |
 | switch to another address | `onionlab identity import identity/<address>.onion/` |
 | updates | automatic, daily, through Tor (`onionlab update` to run one now) |
-| remove onionlab | `onionlab uninstall` (keeps the address; `--purge` deletes it too) |
+| remove onionlab | `onionlab uninstall` (keeps the address; `--purge` deletes it too), then delete the copied folder (`rm -rf ~/onionlab`) |
 
 A watchdog checks every few minutes and repairs what it safely can: it
 restarts tor or the app, restores the firewall, and switches to spare

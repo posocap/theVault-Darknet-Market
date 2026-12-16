@@ -497,3 +497,14 @@ and reports them in `status` (a VM gets the full sandbox).
 | 18 low | wizard defaults to bridges `auto`; unknown config sections refused; settings rewrite via mkstemp; system dirs first in PATH (also install.sh); environment allow-list; timed-out commands killed with their process group; static cap 8 MB; app numeric settings bounded; docs corrected |
 | owner decisions | dedicated bundle signer (OQ-4); demo fingerprint (replace the demo, §2.6); SELinux enforcing, Rocky and no-Python Debian need VMs (OQ-1/3) |
 
+## 9. Delta audit resolution (AUDIT-MIDAS-DELTA-a3a2dc3)
+
+| finding | resolution |
+|---|---|
+| HIGH install.sh signer subset | the shell check now judges root's keys by sshd's own settings for root (`sshd -T -C user=root`, Match included): PermitRootLogin, AuthorizedKeysCommand, root's shell and lock, DenyUsers/AllowUsers/DenyGroups/AllowGroups (user@host patterns never count), every AuthorizedKeysFile path with StrictModes, RevokedKeys (`ssh-keygen -Q`), PubkeyAcceptedAlgorithms; plain key lines only. Python's checks are a superset of these. |
+| control client byte caps | every byte of a reply, data blocks included, counts toward 4 MB; events capped at 1000 x 64 KB |
+| rsync copies .git/.env and the key persists | documented command excludes `.git`, `.env`, `*.bak`; after a successful install the installer deletes the server-side copy of a configured key folder; later installs keep the installed address; GUIDE says to delete the folder after uninstall |
+| regressions | HOME is the target account's for `as_user` commands; the OpenRC app needs the firewall service only when the firewall is applied; vanity fails loudly if libsodium is missing |
+| future-dated freshness | the recorded time is never later than now |
+| remaining PARTIAL notes (accepted) | closure proof uses the distribution's base container image (smaller than cloud images, so a superset is installed on a real server); deb file source is `trusted=yes` after signature + checksum verification; vanity's image digest is trust-on-first-use through Tor; container `--network host` on the operator's machine (to reach local Tor) |
+

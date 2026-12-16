@@ -175,6 +175,7 @@ def run(cmd, check: bool = True, capture: bool = True, timeout: float | None = 6
         gid = grp.getgrnam(as_group).gr_gid if as_group else pwd.getpwnam(as_user).pw_gid
         extra = {"user": as_user, "group": gid,
                  "extra_groups": [], "cwd": "/"}
+        full_env["HOME"] = pwd.getpwnam(as_user).pw_dir or "/"
     try:
         # Own process group, so a timeout kills everything it started.
         child = subprocess.Popen(cmd, stdout=subprocess.PIPE if capture else None,

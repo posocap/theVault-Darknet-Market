@@ -43,6 +43,10 @@ GUARD_TABLE = "onionlab_update_guard"
 BOOTSTRAP_TIMEOUT = 600
 
 
+class BootstrapFailed(Fatal):
+    """The update client could not connect (bridges dead or blocked)."""
+
+
 def torrc_text(bridge_lines: list, socks: int = 0, http: int = 0) -> str:
     lines = ["# Update-only tor client (do not edit)",
              "DataDirectory " + DATA_DIR,
@@ -112,7 +116,8 @@ def _free_port() -> int:
 
 
 @contextlib.contextmanager
-def tor_proxy(tor_bin: str, bridge_lines: list, systemd: bool = True):
+def tor_proxy(tor_bin: str, bridge_lines: list, systemd: bool = True,
+              timeout: float = BOOTSTRAP_TIMEOUT):
     """Yield (socks_url, http_url) once the client has bootstrapped.
 
     Order matters: the ports are chosen and firewalled (root/_apt only)
@@ -146,13 +151,13 @@ def tor_proxy(tor_bin: str, bridge_lines: list, systemd: bool = True):
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                     user=UPDATE_USER, group=UPDATE_USER, extra_groups=[],
                                     cwd="/", env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin"})
-        deadline = time.monotonic() + BOOTSTRAP_TIMEOUT
+        deadline = time.monotonic() + timeout
         ctl = None
         while ctl is None:
             if time.monotonic() > deadline:
-                raise Fatal("update tor client did not start")
+                raise BootstrapFailed("update tor client did not start")
             if proc is not None and proc.poll() is not None:
-                raise Fatal("update tor client exited (exit %s)" % proc.returncode)
+                raise BootstrapFailed("update tor client exited (exit %s)" % proc.returncode)
             try:
                 ctl = TorControl(CONTROL, cookie_path=COOKIE, cookie_owner=UPDATE_USER).__enter__()
             except (ControlError, OSError):
@@ -165,8 +170,8 @@ def tor_proxy(tor_bin: str, bridge_lines: list, systemd: bool = True):
                     break
                 last = "%d%%: %s" % (progress, summary)
                 if time.monotonic() > deadline:
-                    raise Fatal("update tor client did not bootstrap within %d s (%s)"
-                                % (BOOTSTRAP_TIMEOUT, last))
+                    raise BootstrapFailed("update tor client did not bootstrap within %d s (%s)"
+                                          % (timeout, last))
                 time.sleep(2)
             got_socks = _port(ctl.getinfo("net/listeners/socks").get("net/listeners/socks", ""))
             got_http = _port(ctl.getinfo("net/listeners/httptunnel")

@@ -55,11 +55,13 @@ python3 wizard.py preview           # then open http://127.0.0.1:8080
 ## 5. Copy everything to the server
 
 ```sh
-rsync -a ./ root@YOUR.SERVER.IP:onionlab/
+rsync -a --exclude .git --exclude .env --exclude "*.bak" ./ root@YOUR.SERVER.IP:onionlab/
 ```
 
-This copies the whole folder, including `bundle/` and, if you made one,
-`identity/` (your address's secret key).
+This copies the folder, including `bundle/` and, if you made one,
+`identity/` (your address's secret key). After installing, the installer
+deletes that key copy from the server's folder; your original stays on your
+computer, so keep it backed up offline.
 
 ## 6. Install
 

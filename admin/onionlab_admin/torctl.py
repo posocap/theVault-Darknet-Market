@@ -31,7 +31,7 @@ class ControlTimeout(ControlError):
 
 MAX_LINE = 64 * 1024          # bytes in one control line
 MAX_REPLY = 4 * 1024 * 1024   # bytes in one reply
-MAX_EVENTS = 10000            # queued asynchronous events
+MAX_EVENTS = 1000             # queued asynchronous events (each <= MAX_LINE)
 
 
 class TorControl:
@@ -48,6 +48,7 @@ class TorControl:
         self._buf = bytearray()
         self._events: list = []
         self._reply_deadline = None
+        self._reply_bytes = 0
 
     # ------------------------------------------------------------ plumbing
     def __enter__(self) -> "TorControl":
@@ -87,6 +88,11 @@ class TorControl:
             if idx >= 0:
                 line = bytes(self._buf[:idx + 1])
                 del self._buf[:idx + 1]
+                if self._reply_deadline is not None:
+                    # Every byte of a reply counts, data blocks included.
+                    self._reply_bytes += len(line)
+                    if self._reply_bytes > MAX_REPLY:
+                        raise ControlError("tor sent an oversized reply")
                 return line.decode("utf-8", "replace").rstrip("\r\n")
             if len(self._buf) > MAX_LINE:
                 raise ControlError("tor sent an over-long control line")
@@ -106,6 +112,7 @@ class TorControl:
         (or compromised) tor cannot hang or exhaust the root process."""
         lines, size = [], 0
         self._reply_deadline = time.monotonic() + max(self.timeout, 30.0)
+        self._reply_bytes = 0
         try:
             return self._reply_lines(lines, size)
         finally:
@@ -231,8 +238,15 @@ class TorControl:
         self.command("SIGNAL " + name)
 
     # ------------------------------------------------------------ events
-    def wait_for_upload(self, address: str, deadline: float, progress=None, trigger=None) -> bool:
+    def wait_for_upload(self, address: str, deadline: float, progress=None, trigger=None,
+                        all_dirs: bool = False) -> bool:
         """Wait until tor reports HS_DESC UPLOADED for ``address``.
+
+        ``all_dirs``: wait until every upload tor started has finished
+        (UPLOADED or FAILED) and none has started for 10 s, with at least one
+        success. Needed after an access change: until then some directories
+        still hand out the previous descriptor. ``self.upload_stats`` is set
+        to (uploaded, failed).
 
         ``trigger`` (e.g. a reload) runs only after the event subscription is
         in place, so the upload cannot be missed. Without a trigger, call this
@@ -244,13 +258,30 @@ class TorControl:
         if trigger is not None:
             trigger(self)
         last_report = 0.0
+        pending, uploaded, failed, last_event = set(), 0, 0, time.monotonic()
+        self.upload_stats = (0, 0)
         try:
             while time.monotonic() < deadline:
                 while self._events:
                     event = self._events.pop(0)[0].split(" ")
-                    if len(event) >= 3 and event[0] == "HS_DESC" and event[1] == "UPLOADED" \
-                            and event[2] == onion:
-                        return True
+                    if len(event) < 3 or event[0] != "HS_DESC" or event[2] != onion:
+                        continue
+                    hsdir = event[4] if len(event) > 4 else ""
+                    if event[1] == "UPLOAD":
+                        pending.add(hsdir)
+                        last_event = time.monotonic()
+                    elif event[1] in ("UPLOADED", "FAILED"):
+                        pending.discard(hsdir)
+                        last_event = time.monotonic()
+                        if event[1] == "UPLOADED":
+                            uploaded += 1
+                        else:
+                            failed += 1
+                        self.upload_stats = (uploaded, failed)
+                        if event[1] == "UPLOADED" and not all_dirs:
+                            return True
+                if all_dirs and uploaded and not pending and time.monotonic() - last_event >= 10:
+                    return True
                 try:
                     line = self._readline(min(5.0, max(0.1, deadline - time.monotonic())))
                 except ControlTimeout:
@@ -261,6 +292,11 @@ class TorControl:
                 if line.startswith("650"):
                     self._events.append([line[4:]])
                     del self._events[:-MAX_EVENTS]
+            if all_dirs and uploaded:
+                # Tor does not always report the result of every upload;
+                # unconfirmed ones count as not accepted.
+                self.upload_stats = (uploaded, failed + len(pending))
+                return True
             return False
         finally:
             if self.sock is not None:

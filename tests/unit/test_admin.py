@@ -650,5 +650,26 @@ class ControlBoundsTests(unittest.TestCase):
             b.close()
 
 
+
+
+class ControlDataBlockBoundTest(unittest.TestCase):
+    def test_many_data_blocks_count_toward_the_reply_limit(self):
+        from onionlab_admin import torctl
+        import socket as _s
+        a, b = _s.socketpair()
+        try:
+            c = TorControl.__new__(TorControl)
+            c.sock, c.timeout, c._buf, c._events = a, 2.0, bytearray(), []
+            c._reply_deadline, c._reply_bytes = None, 0
+            block = b"250+x=\r\n" + (b"y" * 1000 + b"\r\n") * 1000 + b".\r\n"   # ~1 MB each
+            threading.Thread(target=lambda: b.sendall(block * 6 + b"250 OK\r\n"),
+                             daemon=True).start()
+            with self.assertRaises(torctl.ControlError):
+                c._reply()
+        finally:
+            a.close()
+            b.close()
+
+
 if __name__ == "__main__":
     unittest.main()
