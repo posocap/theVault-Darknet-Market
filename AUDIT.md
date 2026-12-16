@@ -388,12 +388,20 @@ keeps the address; purge with `--remove-packages` removes tor.
 
 | target | result |
 |---|---|
-| Debian 13 (Tor Project repo, tor 0.4.9.18) | all steps pass |
-| Debian 13 + `--bridges auto` (obfs4 via lyrebird) | installs, bootstraps through bridges, status clean, reachable |
-| Fedora 43 (container) | all steps pass |
-| Ubuntu 24.04 (ssh.socket activation) | all steps pass |
-| Alpine 3.22 (OpenRC, busybox init) | all OpenRC steps pass (reduced suite: `e2e-openrc.sh`) |
-| Rocky 9 (EPEL), Arch | see §6 OQ-3 |
+| Debian 13, signed offline bundle, all package sources removed, bridges (07bea28a, 2026-12-16) | all 24 checks pass |
+| Fedora 43, signed offline bundle, all package sources removed, bridges (07bea28a, 2026-12-16) | all 24 checks pass |
+| Ubuntu 24.04, Alpine 3.22 (OpenRC) | passed at v0.2.0; not re-run for round 3 |
+| Rocky 9 | no result: its systemd 252 cannot boot in a rootless container on the test host (credentials "Protocol error", inotify limits); needs a VM (OQ-3) |
+| Arch | not re-run (OQ-3) |
+
+Each run checks, among others: install from the signed bundle with no
+package source available; key-only SSH confirmed against the running sshd;
+no app TCP listener, local users refused at the app socket, no PROXY line
+refused; outbound rule for the app uid; kernel/crash/log hardening files;
+updates through the separate Tor client with distro timers off; onion
+reachable through a separate Tor client; client authorization (unauthorized
+refused, authorized served); watchdog heals; identity import/export;
+uninstall restores timers and leaves nothing behind. Unit tests: 88.
 
 Bugs found by these runs and fixed (each would have hit real users):
 container sandbox namespace failures (now probed, §2.10); `socket.makefile`
