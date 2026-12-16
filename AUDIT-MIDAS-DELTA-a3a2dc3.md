@@ -1,0 +1,8 @@
+# Midas delta re-audit — a3a2dc3 (fixes 9b1e490)
+92 unit tests pass executed.
+FIXED: #1 watchdog race (low residual watchdog-state write outside lock, stale allow_ports).
+HIGH remains PARTIAL: #2 install.sh parity narrower but strict-subset claim false — shell accepts root keys Python/sshd refuse: DenyUsers/DenyGroups/AllowGroups, custom AuthorizedKeysFile (shell trusts /root/.ssh/authorized_keys sshd ignores), RevokedKeys, PubkeyAcceptedAlgorithms, root nologin. install.sh:55-73, host.py:308-466. Reverse sudo-admin signer availability only.
+PARTIAL all other 16: SSH proof (shadow expiry/PAM, signer user_conf unwired, contexts, OpenRC reload), future bundle ≤1d/max poison, closure base-image deps + deb trusted=yes, vanity TOFU digest + unpinned toolchain bias, bundle pull proxy unverified/host network, torctl data-block cap bypass reproduced 12MB vs 4MB + event byte cap, system tor renamed/enabled instance/OpenRC mask, direct consent broad boolean/divergence, update port squat/failed-state, firewall connected UDP/root-resolver, uninstall verify gaps, hardening /run overrides, users extra groups/parent symlinks, identity backup/start windows, web throttle/captcha/buffering/OpenRC sandbox, wizard/SELinux/PATH residuals.
+OPEN docs: QUICKSTART/GUIDE rsync -a ./ copies .git/.env/identity secret, persists after uninstall.
+Regressions: clean_env HOME=/root for as_user; OpenRC need firewall vs allow-weaker boot; vanity libsodium glob silent; allow_direct overwritten reinstall.
+Bottom: one high left, narrower. Fix shell signer checks (or embed Python verifier) + torctl byte counting + rsync excludes = zero-high.
