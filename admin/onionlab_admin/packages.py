@@ -12,6 +12,9 @@ import subprocess
 import tempfile
 import urllib.request
 
+# Never an ambient proxy from the environment.
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
 from .common import Distro, Fatal, info, ok, run, warn, which, write_file
 
 TOR_REPO_URL = "https://deb.torproject.org/torproject.org"
@@ -89,6 +92,8 @@ class Packages:
 
     def _env(self, base: dict | None = None) -> dict:
         env = dict(base or {})
+        if self.bundle is not None and self.family == "deb":
+            env["APT_CONFIG"] = self.bundle.apt_config()
         if self.proxy:
             socks, http = self.proxy
             # libcurl-based tools (dnf, zypper, pacman) use the SOCKS URL;
@@ -347,8 +352,14 @@ class Packages:
             ""]), 0o644)
         self.state["tor_repo"] = True
         self._refreshed = False
-        # The keyring package keeps the signing key current from now on.
-        self.install(["deb.torproject.org-keyring"])
+        try:
+            # The keyring package keeps the signing key current from now on.
+            self.install(["deb.torproject.org-keyring"])
+        except Fatal:
+            # Never leave a half-configured repository behind.
+            self.remove_tor_repo()
+            self.state.pop("tor_repo", None)
+            raise
         ok("Tor Project repository configured (signing key %s verified)" % TOR_KEY_FPR[-16:])
         return True
 
@@ -400,7 +411,7 @@ def _fetch(url: str, limit: int) -> bytes:
     version = run(["apt-get", "--version"], check=False).stdout.split()
     apt = version[1] if len(version) > 1 else "2.6.1"
     req = urllib.request.Request(url, headers={"User-Agent": "Debian APT-HTTP/1.3 (%s)" % apt})
-    with urllib.request.urlopen(req, timeout=30) as resp:  # TLS verified by default
+    with _NO_PROXY_OPENER.open(req, timeout=30) as resp:  # TLS verified by default
         data = resp.read(limit + 1)
     if len(data) > limit:
         raise OSError("response too large")

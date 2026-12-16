@@ -17,6 +17,7 @@ import platform
 import shutil
 
 import tempfile
+import time
 
 from .common import STATE_DIR, Distro, Fatal, ensure_dir, ok, run, warn, which, write_file
 
@@ -87,6 +88,7 @@ class Bundle:
             assert all(_safe_rel(r) and isinstance(d, str) and len(d) == 64
                        for r, d in m["files"].items())
             assert isinstance(m.get("bridges", []), list)
+            assert isinstance(m["created"], int) and m["created"] > 0
         except (OSError, ValueError, KeyError, TypeError, AssertionError):
             raise Fatal("package bundle manifest is malformed or of an unsupported format; "
                         "rebuild the bundle")
@@ -117,6 +119,8 @@ class Bundle:
                     raise Fatal("package bundle contains a symlink: %s" % rel)
                 if name in names and rel not in m["files"] and rel not in TOP_FILES:
                     raise Fatal("package bundle contains an unlisted file: %s" % rel)
+        self.created = m["created"]
+        self.age_days = (time.time() - self.created) / 86400
         self.family = m["family"]
         self.pkgdir = os.path.join(path, "pkgs")
         self.bridges = [b for b in m.get("bridges", []) if isinstance(b, str)]
@@ -172,7 +176,19 @@ class Bundle:
         lines += ["gpgcheck=1", "gpgkey=" + " ".join("file://%s/%s" % (keys, k)
                                                    for k in keyfiles)]
         write_file(os.path.join(repos, "onionlab-bundle.repo"), "\n".join(lines) + "\n", 0o644)
-        return ["--setopt=reposdir=" + repos]
+        return ["--setopt=reposdir=" + repos, "--noplugins"]
+
+    def apt_config(self) -> str:
+        """An APT_CONFIG file for bundle installs. apt reads it BEFORE
+        apt.conf.d, so pointing Dir::Etc::Parts at an empty directory keeps
+        the system's own apt settings and hooks (proxies, Post-Invoke
+        commands that may fetch) out of an offline install."""
+        base = os.path.join(STATE_DIR, "bundle-apt")
+        empty = os.path.join(base, "no-parts")
+        ensure_dir(empty, 0o755)
+        path = os.path.join(base, "apt.conf")
+        write_file(path, 'Dir::Etc::Parts "%s";\nDir::Etc::Main "/dev/null";\n' % empty, 0o644)
+        return path
 
 
 def stage(repo: str | None, distro: Distro) -> Bundle | None:

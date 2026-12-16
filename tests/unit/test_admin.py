@@ -148,11 +148,49 @@ class DistroTests(unittest.TestCase):
 
 
 class SshKeyTests(unittest.TestCase):
-    def test_key_line_regex(self):
-        good = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDxW9iW3gZyD6yQm1o0b2Pp5mQ8hV0w1x2y3z4A5B6C7 me"
-        self.assertTrue(host.KEY_LINE_RE.search(good))
-        self.assertTrue(host.KEY_LINE_RE.search('from="10.0.0.1" ' + good))
-        self.assertFalse(host.KEY_LINE_RE.search("ssh-ed25519 short"))
+    KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDxW9iW3gZyD6yQm1o0b2Pp5mQ8hV0w1x2y3z4A5B6C7"
+
+    def _home(self, tmp, lines, mode=0o600):
+        import types
+        os.chmod(tmp, 0o700)
+        os.makedirs(os.path.join(tmp, ".ssh"), 0o700)
+        path = os.path.join(tmp, ".ssh", "authorized_keys")
+        with open(path, "w") as fh:
+            fh.write("\n".join(lines) + "\n")
+        os.chmod(path, mode)
+        return types.SimpleNamespace(pw_name="admin", pw_dir=tmp, pw_uid=os.getuid(),
+                                     pw_gid=os.getgid(), pw_shell="/bin/bash")
+
+    def test_only_real_login_keys_count(self):
+        conf = {"authorizedkeysfile": [".ssh/authorized_keys"], "strictmodes": ["yes"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            pw = self._home(tmp, ["# " + self.KEY, "cert-authority " + self.KEY,
+                                  'command="/bin/true" ' + self.KEY, 'from="10.0.0.1" ' + self.KEY,
+                                  "ssh-ed25519 short"])
+            self.assertEqual(host.login_keys(pw, conf), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            pw = self._home(tmp, ["restrict,pty " + self.KEY + " me@laptop"])
+            self.assertEqual(host.login_keys(pw, conf), [self.KEY])
+        with tempfile.TemporaryDirectory() as tmp:
+            pw = self._home(tmp, [self.KEY], mode=0o666)        # StrictModes rejects it
+            self.assertEqual(host.login_keys(pw, conf), [])
+            conf_loose = dict(conf, strictmodes=["no"])
+            self.assertEqual(host.login_keys(pw, conf_loose), [self.KEY])
+
+    def test_accounts_sshd_would_refuse(self):
+        import types
+        pw = types.SimpleNamespace(pw_name="root", pw_dir="/root", pw_uid=0, pw_gid=0,
+                                   pw_shell="/bin/bash")
+        self.assertFalse(host.account_can_log_in(pw, {"permitrootlogin": ["no"]}))
+        self.assertTrue(host.account_can_log_in(pw, {"permitrootlogin": ["prohibit-password"]}))
+        nologin = types.SimpleNamespace(pw_name="x", pw_dir="/", pw_uid=5000, pw_gid=5000,
+                                        pw_shell="/usr/sbin/nologin")
+        self.assertFalse(host.account_can_log_in(nologin, {}))
+        user = types.SimpleNamespace(pw_name="alice", pw_dir="/", pw_uid=5001, pw_gid=5001,
+                                     pw_shell="/bin/bash")
+        self.assertFalse(host.account_can_log_in(user, {"allowusers": ["bob carol@10.*"]}))
+        self.assertTrue(host.account_can_log_in(user, {"allowusers": ["bob alice@10.*"]}))
+        self.assertFalse(host.account_can_log_in(user, {"denyusers": ["al*"]}))
 
     def test_keys_command_means_unknown(self):
         self.assertEqual(host.admins_with_keys({"authorizedkeyscommand": ["/usr/bin/fetch %u"]}), [])
@@ -315,6 +353,7 @@ class OfflineBundleTest(unittest.TestCase):
             with open(os.path.join(tmp, rel), "wb") as fh:
                 fh.write(data)
         manifest = {"format": 1, "id": "debian", "version": "13", "family": "deb",
+                    "created": int(__import__("time").time()),
                     "arch": "amd64", "packages": ["tor"], "bridges": ["obfs4 x"],
                     "files": {r: hashlib.sha256(d).hexdigest() for r, d in files.items()}}
         with open(os.path.join(tmp, "manifest.json"), "w") as fh:
@@ -443,6 +482,112 @@ class HardeningTest(unittest.TestCase):
         for name in ("onionlab-tor.openrc", "onionlab-app.openrc"):
             with open(os.path.join(units, name)) as fh:
                 self.assertIn('rc_ulimit="-c 0"', fh.read())
+
+
+
+
+class RedactionTest(unittest.TestCase):
+    def test_admin_log_never_holds_addresses(self):
+        from onionlab_admin.common import redact
+        onion = "a" * 56 + ".onion"
+        msg = "published %s via 37.218.245.14:443 [2001:db8::1]:443 %s loop 127.0.0.1:9" % (
+            onion, "ABCDEF0123" * 4)
+        out = redact(msg)
+        for leaked in (onion, "37.218.245.14", "2001:db8::1", "ABCDEF0123" * 4):
+            self.assertNotIn(leaked, out)
+        self.assertIn("127.0.0.1", out)
+
+
+
+
+class SysctlChoiceTest(unittest.TestCase):
+    def test_never_weakens_a_stricter_value(self):
+        from onionlab_admin import hardening
+        cur = {"kernel.yama.ptrace_scope": "3", "net.ipv4.conf.all.rp_filter": "1",
+               "kernel.kptr_restrict": "0", "net.ipv4.tcp_timestamps": "1"}
+        got = hardening.chosen_values(cur)
+        self.assertEqual(got["kernel.yama.ptrace_scope"], "3")      # kept stricter
+        self.assertEqual(got["net.ipv4.conf.all.rp_filter"], "1")   # strict kept
+        self.assertEqual(got["kernel.kptr_restrict"], "2")
+        self.assertEqual(got["net.ipv4.tcp_timestamps"], "0")
+        got = hardening.chosen_values({"net.ipv4.conf.all.rp_filter": "0"})
+        self.assertEqual(got["net.ipv4.conf.all.rp_filter"], "2")
+
+
+
+
+class Round2IdentityTests(unittest.TestCase):
+    def test_low_order_client_keys_refused(self):
+        import base64
+        from onionlab_admin.common import Fatal
+        for value in (0, 1, tor.LOW_ORDER_X25519 and max(tor.LOW_ORDER_X25519)):
+            key = base64.b32encode(value.to_bytes(32, "little")).decode().rstrip("=")
+            with self.assertRaises(Fatal):
+                tor.normalize_client_key(key)
+
+    def test_identity_import_refuses_special_files(self):
+        from onionlab_admin import identity
+        from onionlab_admin.common import Fatal
+        with tempfile.TemporaryDirectory() as tmp:
+            os.mkfifo(os.path.join(tmp, "hs_ed25519_secret_key"))
+            with self.assertRaises(Fatal):
+                identity.read_identity(tmp)
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "big"), "wb") as fh:
+                fh.write(b"x" * 1000)
+            os.symlink(os.path.join(tmp, "big"), os.path.join(tmp, "hs_ed25519_secret_key"))
+            with self.assertRaises(Fatal):
+                identity.read_identity(tmp)
+
+
+
+
+class Round2BridgeTests(unittest.TestCase):
+    LINE = "obfs4 37.218.245.14:443 %s cert=%s iat-mode=0" % ("A" * 40, "c" * 70)
+
+    def test_duplicates_take_one_slot_and_bad_marks_expire(self):
+        from onionlab_admin import bridges
+        orig = bridges.pt_binary
+        bridges.pt_binary = lambda: ("/usr/bin/lyrebird", ("obfs4", "webtunnel"))
+        try:
+            self.assertEqual(len(bridges.select("auto", [], (), [self.LINE] * 4)), 1)
+        finally:
+            bridges.pt_binary = orig
+        state = {}
+        bridges.mark_bad(state, [self.LINE])
+        self.assertEqual(bridges.bad_keys(state), [bridges.key(self.LINE)])
+        state["bad_bridges"][0][1] -= bridges.BAD_FOR + 1
+        self.assertEqual(bridges.bad_keys(state), [])
+
+    def test_webtunnel_servername_checked(self):
+        from onionlab_admin import bridges
+        base = "webtunnel [2001:db8::1]:443 %s url=https://bridge.example.org/p ver=0.0.1" % ("A" * 40)
+        self.assertIsNotNone(bridges.parse_line(base + " servername=cdn.example.org"))
+        for bad in ("10.0.0.1", "localhost", "x.onion", "bad_name.example"):
+            self.assertIsNone(bridges.parse_line(base + " servername=" + bad), bad)
+
+
+
+
+class PersistOverridesTest(unittest.TestCase):
+    def test_flags_written_back_keeping_comments(self):
+        from onionlab_admin.settings import Settings
+        with tempfile.NamedTemporaryFile("w", suffix=".ini", delete=False) as fh:
+            fh.write("[tor]\n# how to connect\nbridges = auto\n\n[host]\n# comment\nfirewall = yes\n")
+        try:
+            s = Settings.load(fh.name)
+            s.set("tor", "bridges", "none")
+            s.set("host", "time_sync", "no")
+            s.persist(fh.name)
+            text = open(fh.name).read()
+            self.assertIn("# how to connect", text)
+            self.assertIn("bridges = none", text)
+            self.assertIn("time_sync = no", text)
+            again = Settings.load(fh.name)
+            self.assertEqual(again.parser.get("tor", "bridges"), "none")
+            self.assertEqual(again.parser.get("host", "time_sync"), "no")
+        finally:
+            os.unlink(fh.name)
 
 
 if __name__ == "__main__":

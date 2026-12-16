@@ -6,8 +6,10 @@ After=network.target onionlab-tor.service
 [Service]
 Type=simple
 User=onionlab-app
-Group=onionlab-app
-ExecStart=@PYTHON@ -I -B /usr/local/lib/onionlab/onionlab-app --config /etc/onionlab/onionlab.ini --site-dir /usr/local/lib/onionlab/site --socket /run/onionlab-app/http.sock --socket-group onionlab-web
+# Primary group = the socket group, so the socket tor connects to is
+# created group-owned by it (only tor is otherwise a member).
+Group=onionlab-web
+ExecStart=@PYTHON@ -I -B /usr/local/lib/onionlab/onionlab-app --config /etc/onionlab/app.ini --site-dir /usr/local/lib/onionlab/site --socket /run/onionlab-app/http.sock --socket-group onionlab-web
 Restart=on-failure
 RestartSec=3s
 StateDirectory=onionlab-app

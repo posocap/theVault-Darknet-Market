@@ -5,7 +5,10 @@ from __future__ import annotations
 import datetime
 import grp
 import json
+import contextlib
+import fcntl
 import os
+import re
 import pwd
 import shutil
 import subprocess
@@ -15,7 +18,8 @@ import sys
 LIB_DIR = "/usr/local/lib/onionlab"
 CLI_PATH = "/usr/local/sbin/onionlab"
 ETC_DIR = "/etc/onionlab"
-CONFIG_PATH = ETC_DIR + "/onionlab.ini"
+CONFIG_PATH = ETC_DIR + "/onionlab.ini"     # root only (bridge lines)
+APP_CONFIG_PATH = ETC_DIR + "/app.ini"     # what the web app may read
 TORRC_PATH = ETC_DIR + "/torrc"
 NFT_PATH = ETC_DIR + "/firewall.nft"
 STATE_DIR = "/var/lib/onionlab"              # root-only admin state
@@ -61,15 +65,31 @@ class Fatal(Exception):
 
 
 # ---------------------------------------------------------------- output
+_ONION_RE = re.compile(r"\b[a-z2-7]{56}\.onion\b")
+_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_IPV6_RE = re.compile(r"(?<![\w:])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?![\w:])")
+_BRIDGE_FPR_RE = re.compile(r"\b[0-9A-F]{40}\b")
+
+
+def redact(msg: str) -> str:
+    """What goes into the admin log never holds the onion address, IP
+    addresses or bridge fingerprints (the terminal still shows them)."""
+    msg = _ONION_RE.sub("<onion>", msg)
+    msg = _BRIDGE_FPR_RE.sub("<fingerprint>", msg)
+    msg = _IPV4_RE.sub(lambda m: m.group(0) if m.group(0).startswith("127.") else "<ip>", msg)
+    return _IPV6_RE.sub("<ip6>", msg)
+
+
 class Output:
     quiet = False
     color = sys.stdout.isatty()
 
     @classmethod
     def _log_file(cls, level: str, msg: str) -> None:
+        msg = redact(msg)
         if os.geteuid() != 0:
             return
-        if not os.path.isdir(LOG_DIR):   # created per command by cli.main()
+        if os.path.islink(LOG_DIR) or not os.path.isdir(LOG_DIR):   # made by cli.main()
             return
         stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         try:
@@ -120,20 +140,35 @@ def which(name: str) -> str | None:
     return shutil.which(name, path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
 
 
+PROXY_VARS = ("http_proxy", "https_proxy", "ftp_proxy", "all_proxy", "no_proxy")
+SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def clean_env() -> dict:
+    """The environment for every command: a fixed system PATH, the C locale,
+    and no inherited proxy settings (an ambient proxy would silently route
+    traffic; the update path sets its Tor proxy explicitly)."""
+    env = {k: v for k, v in os.environ.items()
+           if k.lower() not in PROXY_VARS and not k.startswith(("LD_", "PYTHON"))}
+    env.update(PATH=SAFE_PATH, LC_ALL="C", LANG="C")
+    return env
+
+
 def run(cmd, check: bool = True, capture: bool = True, timeout: float | None = 600,
         env: dict | None = None, input_text: str | None = None,
-        as_user: str | None = None) -> subprocess.CompletedProcess:
+        as_user: str | None = None, as_group: str | None = None) -> subprocess.CompletedProcess:
     """Run a command (list form only — never a shell). Logs failures.
 
     ``as_user`` drops to that user (and its primary group, no supplementary
     groups) for the child only.
     """
-    full_env = dict(os.environ, LC_ALL="C", LANG="C")
+    full_env = clean_env()
     if env:
         full_env.update(env)
     extra = {}
     if as_user:
-        extra = {"user": as_user, "group": pwd.getpwnam(as_user).pw_gid,
+        gid = grp.getgrnam(as_group).gr_gid if as_group else pwd.getpwnam(as_user).pw_gid
+        extra = {"user": as_user, "group": gid,
                  "extra_groups": [], "cwd": "/"}
     try:
         proc = subprocess.run(cmd, capture_output=capture, text=True, timeout=timeout,
@@ -249,8 +284,9 @@ _selinux: bool | None = None
 def selinux_enabled() -> bool:
     global _selinux
     if _selinux is None:
-        tool = which("selinuxenabled")
-        _selinux = bool(tool) and run([tool], check=False).returncode == 0
+        # The kernel's own view (a tool may be missing or a stray binary):
+        # SELinux is enabled when selinuxfs is mounted with an enforce file.
+        _selinux = os.path.exists("/sys/fs/selinux/enforce")
     return _selinux
 
 
@@ -299,11 +335,14 @@ class Distro:
         self.family = self.FAMILY_BY_ID.get(self.id)
         if self.family is None:
             for candidate in self.like:
-                if candidate in self.FAMILY_BY_ID:
+                # A distribution that is only "fedora-like" (e.g. Mageia,
+                # which has its own repositories) is not assumed compatible.
+                if candidate in self.FAMILY_BY_ID and candidate != "fedora":
                     self.family = self.FAMILY_BY_ID[candidate]
                     break
         self.is_fedora = self.id == "fedora"
-        self.is_el = self.family == "rpm" and not self.is_fedora and self.id != "nobara"
+        self.is_el = self.id in ("rhel", "centos", "rocky", "almalinux", "ol") or (
+            self.family == "rpm" and any(c in ("rhel", "centos") for c in self.like))
 
     @property
     def codename(self) -> str:
@@ -411,3 +450,22 @@ class Services:
         if since:
             cmd += ["--since", since]
         return run(cmd, check=False).stdout
+
+
+@contextlib.contextmanager
+def exclusive(wait: bool):
+    """One lock for everything that changes the system (install, update,
+    watchdog repairs, key changes, uninstall). Yields False if busy and
+    ``wait`` is False. The lock file lives in the root-only state directory
+    (writable inside the watchdog's sandbox)."""
+    os.makedirs(STATE_DIR, 0o700, exist_ok=True)
+    fd = os.open(os.path.join(STATE_DIR, "lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+    finally:
+        os.close(fd)

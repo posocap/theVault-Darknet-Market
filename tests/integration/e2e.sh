@@ -95,18 +95,18 @@ done
 pass "no default client tor running"
 
 step "kernel, crash-dump and log hardening"
-[ -f /etc/sysctl.d/90-onionlab.conf ] || fail "sysctl drop-in missing"
-grep -q '^net.ipv4.tcp_timestamps = 0' /etc/sysctl.d/90-onionlab.conf || fail "timestamps not in drop-in"
+[ -f /etc/sysctl.d/zz-onionlab.conf ] || fail "sysctl drop-in missing"
+grep -q '^net.ipv4.tcp_timestamps = 0' /etc/sysctl.d/zz-onionlab.conf || fail "timestamps not in drop-in"
 if [ -w /proc/sys/net/ipv4/tcp_timestamps ]; then
   [ "$(cat /proc/sys/net/ipv4/tcp_timestamps)" = 0 ] || fail "TCP timestamps still on"
 else
   echo "  (container mounts /proc/sys read-only: live value not checkable; drop-in applies at boot)"
 fi
-grep -q '^Storage=none' /etc/systemd/coredump.conf.d/50-onionlab.conf || fail "coredump storage not off"
+grep -q '^Storage=none' /etc/systemd/coredump.conf.d/zz-onionlab.conf || fail "coredump storage not off"
 for u in onionlab-tor onionlab-app; do
   [ "$(systemctl show -p LimitCORE --value $u)" = 0 ] || fail "$u may dump core"
 done
-grep -q '^Storage=volatile' /etc/systemd/journald.conf.d/50-onionlab.conf || fail "journal not volatile"
+grep -q '^Storage=volatile' /etc/systemd/journald.conf.d/zz-onionlab.conf || fail "journal not volatile"
 pass "no core dumps; TCP timestamps off; logs in memory only"
 
 step "watchdog and update units run under their own sandbox"
@@ -204,8 +204,8 @@ onionlab uninstall -y --purge --remove-packages >/dev/null
 [ ! -e /var/lib/onionlab-tor ] || fail "identity not purged"
 hash -r 2>/dev/null || true   # dash caches command paths: forget the removed binary
 command -v tor >/dev/null 2>&1 && fail "tor package not removed"
-for f in /etc/sysctl.d/90-onionlab.conf /etc/systemd/coredump.conf.d/50-onionlab.conf \
-         /etc/systemd/journald.conf.d/50-onionlab.conf; do
+for f in /etc/sysctl.d/zz-onionlab.conf /etc/systemd/coredump.conf.d/zz-onionlab.conf \
+         /etc/systemd/journald.conf.d/zz-onionlab.conf; do
   [ -e "$f" ] && fail "$f left behind by uninstall"
 done
 for t in apt-daily.timer apt-daily-upgrade.timer dnf-makecache.timer; do

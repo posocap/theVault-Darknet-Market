@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import argparse
+import contextlib
 import json
 import os
+import re
 import sys
 import time
 
-from . import host, identity, tor
-from .common import (UPDATE_DIR, APP_DATA_DIR, CLI_PATH, CONFIG_PATH, ETC_DIR, LIB_DIR, LOG_DIR,
+from . import bridges, host, identity, offline, tor
+from .common import (SSHD_DROPIN as SSHD_DROPIN_PATH, exclusive, UPDATE_DIR, APP_DATA_DIR, CLI_PATH, CONFIG_PATH, ETC_DIR, LIB_DIR, LOG_DIR,
                      OPENRC_PERIODIC, OPENRC_SERVICES, STATE_DIR, SYSTEMD_UNITS, TOR_DATA_DIR,
-                     TOR_RUN_DIR, TOR_USER, APP_USER, UNIT_APP, UNIT_FIREWALL, UNIT_TOR,
+                     TOR_RUN_DIR, UNIT_APP, UNIT_FIREWALL, UNIT_TOR,
                      TIMER_UPDATE, TIMER_WATCHDOG, WATCHDOG_STATE_PATH, Distro, Fatal, Output,
                      Services, chown_tree, in_container, info, load_state, ok, remove_path, run, save_state, warn,
                      which, write_file)
@@ -154,7 +157,7 @@ def status(args) -> int:
     ssh = host.ssh_ports()
     allowed = {p for p, proto in settings.allow_ports if proto == "tcp"}
     for sock in host.public_listeners():
-        if sock["port"] not in ssh and sock["port"] not in allowed and sock["comm"] != "tor":
+        if sock["port"] not in ssh and sock["port"] not in allowed and not host.is_tor(sock):
             r.warn("public listener on port %d (%s) shares this server's IP" % (sock["port"], sock["comm"]))
     sshd = host.sshd_effective()
     if sshd.get("passwordauthentication", ["no"])[0] == "yes":
@@ -196,7 +199,15 @@ def check(args) -> int:
     Output.quiet = args.quiet
     state = load_state()
     if not state.get("install_complete"):
-        return 0  # installing or uninstalled: never interfere
+        if not state.get("version"):
+            return 0                 # never installed, or uninstalled
+        # Installed before, but the last install did not finish. Never
+        # repair a half-installed system; say so instead of staying silent.
+        with exclusive(wait=False) as free:
+            if free:                 # (busy = an install is running right now)
+                warn("the last install.sh run did not complete; re-run it")
+                return 1
+        return 0
     services = Services()
     settings = Settings.load(CONFIG_PATH)
     wd = _load_watchdog()
@@ -204,6 +215,36 @@ def check(args) -> int:
     problems = []
     tor_unit, app_unit = _unit(services, UNIT_TOR), _unit(services, UNIT_APP)
 
+
+    # firewall first, always (even while an update holds the lock): another
+    # tool may have flushed or altered the ruleset. Restored with the SSH
+    # ports in use NOW, so a changed SSH port is never locked out.
+    if state.get("firewall") == "applied" and not host.firewall_intact(state):
+        problems.append("firewall rules missing or altered")
+        if args.heal and host.nft_binary():
+            warn("restoring the firewall rules")
+            try:
+                host.apply_firewall(services, host.ssh_ports(), settings.allow_ports, state)
+            except (Fatal, OSError) as exc:
+                warn("could not restore the firewall: %s" % exc)
+            if host.firewall_intact(state):
+                problems.pop()
+                save_state(state)
+
+    held_ctx = exclusive(wait=False) if args.heal else contextlib.nullcontext(True)
+    with held_ctx as held:
+        if not held:
+            problems.append("repairs skipped: another onionlab operation is running")
+            args = argparse.Namespace(**dict(vars(args), heal=False))
+        _check_services(args, services, settings, state, wd, now, problems, tor_unit, app_unit)
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    write_file(WATCHDOG_STATE_PATH, json.dumps(wd) + "\n", 0o600)
+    for problem in problems:
+        warn(problem)
+    return 1 if problems else 0
+
+
+def _check_services(args, services, settings, state, wd, now, problems, tor_unit, app_unit):
     def restart_tor(reason: str) -> None:
         last = wd.get("last_tor_restart", 0)
         if now - last < TOR_RESTART_COOLDOWN:
@@ -228,7 +269,7 @@ def check(args) -> int:
                 progress, _summary = ctl.bootstrap_progress()
                 addr = tor.onion_address()
                 healthy = progress == 100 and bool(addr) and ctl.has_descriptor(addr)
-            if running and not installed.startswith(running.rstrip(".")):
+            if running and _norm_version(running) != _norm_version(installed):
                 problems.append("tor upgraded on disk (%s -> %s)" % (running, installed))
                 if args.heal:
                     restart_tor("tor binary was upgraded")
@@ -239,8 +280,10 @@ def check(args) -> int:
                 problems.append("tor not ready (bootstrap %d%%, %d min)" % (progress, (now - stuck) // 60))
                 if args.heal and now - stuck > STUCK_GRACE \
                         and now - wd.get("last_tor_restart", 0) >= TOR_RESTART_COOLDOWN:
-                    if settings.bridges_mode == "auto":
-                        _refresh_bridges(settings, services, state)
+                    if settings.bridges_mode == "auto" and not _refresh_bridges(settings, services,
+                                                                                state):
+                        problems.append("bridges exhausted: recovery required (copy a freshly "
+                                        "built bundle to the server and re-run install.sh)")
                     restart_tor("not ready for %d minutes" % ((now - stuck) // 60))
         except ControlError as exc:
             problems.append("tor control unreachable: %s" % exc)
@@ -257,35 +300,32 @@ def check(args) -> int:
             if app_check(settings.proxy_protocol):
                 problems.pop()
 
-    # firewall (another tool may have flushed the ruleset)
-    if state.get("firewall") == "applied" and not host.firewall_loaded():
-        problems.append("firewall table missing")
-        if args.heal and host.nft_binary():
-            warn("reloading the firewall table")
-            run([host.nft_binary(), "-f", "/etc/onionlab/firewall.nft"], check=False)
-            if host.firewall_loaded():
-                problems.pop()
 
-    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
-    write_file(WATCHDOG_STATE_PATH, json.dumps(wd) + "\n", 0o600)
-    for problem in problems:
-        warn(problem)
-    return 1 if problems else 0
+def _norm_version(text: str) -> tuple:
+    """'0.4.8.13' -> (0, 4, 8, 13); exact comparison, never by prefix."""
+    return tuple(int(p) for p in re.findall(r"\d+", text.split("-")[0])[:4])
 
 
-def _refresh_bridges(settings, services, state) -> None:
-    """Automatic bridges stop working over time (blocked, retired): fetch a
-    fresh set before restarting a tor that cannot bootstrap."""
-    from .install import mark_bridges_bad, resolve_bridges, write_torrc
+def _refresh_bridges(settings, services, state) -> bool:
+    """Bridges stop working over time (blocked, retired). Replace them from
+    the offline bundle's spares, with no network access at all (the
+    watchdog has none, and must not contact bridges.torproject.org). False
+    if no usable spare is left: then a person has to bring a fresh bundle."""
+    from .install import mark_bridges_bad, write_torrc
+    bundle = offline.stage(None, Distro())
+    if bundle is None or not bundle.bridges:
+        return False
     try:
-        if settings.bridges_mode == "auto":
-            mark_bridges_bad(state, state.get("bridges", []))
-        lines = resolve_bridges(settings, None, state, refresh=True)
+        mark_bridges_bad(state, state.get("bridges", []))
+        lines = bridges.select("auto", [], bridges.bad_keys(state), bundle.bridges)
         write_torrc(settings, services, state, tor.tor_binary(), lines)
+        state["bridges"] = lines
         save_state(state)
-        info("fetched %d fresh bridge(s)" % len(lines))
-    except Fatal as exc:
-        warn("could not refresh bridges: %s" % exc)
+        info("switched to %d spare bridge(s) from the bundle" % len(lines))
+        return True
+    except (Fatal, OSError) as exc:
+        warn("could not switch bridges: %s" % exc)
+        return False
 
 
 # ======================================================================= client auth
@@ -295,9 +335,18 @@ def _apply_client_change(services: Services) -> None:
     addr = tor.onion_address()
     if not addr:
         raise Fatal("no onion address yet")
+    unit = _unit(services, UNIT_TOR)
+
+    def reload(_ctl):
+        # Through the service manager, so the unit's ExecReload check of the
+        # client files runs first (a controller RELOAD would skip it).
+        try:
+            services.reload(unit)
+        except Fatal as exc:
+            raise Fatal("tor refused the change (client authorization check failed): %s" % exc)
+
     with TorControl() as ctl:
-        published = ctl.wait_for_upload(addr, time.monotonic() + 300,
-                                        trigger=lambda c: c.signal("RELOAD"))
+        published = ctl.wait_for_upload(addr, time.monotonic() + 300, trigger=reload)
     if not published:
         raise Fatal("tor did not publish an updated descriptor within 5 minutes")
     ok("updated descriptor published")
@@ -331,8 +380,17 @@ def client_auth(args) -> int:
         except Fatal:
             tor.remove_client(name)
             raise
+        previous_mode = tor.access_mode()
         tor.set_access_mode("private")
-        _apply_client_change(services)
+        try:
+            _apply_client_change(services)
+        except Fatal:
+            # All or nothing: never leave a client authorized whose key was
+            # never shown to anyone.
+            tor.remove_client(name)
+            tor.set_access_mode(previous_mode)
+            services.reload(_unit(services, UNIT_TOR))
+            raise
         ok("client %r authorized%s" % (name, " — the service is now PRIVATE: only authorized "
                                        "clients can reach it" if first else ""))
         if private:
@@ -391,10 +449,17 @@ def identity_cmd(args) -> int:
     deadline = time.monotonic() + 600
     try:
         published = wait_published(new["address"], deadline)
+        problem = None if published else "tor did not publish %s within 10 minutes" % new["address"]
     except ControlError as exc:
-        raise Fatal("tor did not come back after the identity change: %s" % exc)
-    if not published:
-        raise Fatal("tor did not publish %s within 10 minutes" % new["address"])
+        problem = "tor did not come back after the identity change: %s" % exc
+    if problem:
+        # All or nothing: put the previous identity back.
+        services.stop(tor_unit)
+        if backup:
+            identity.install_identity(identity.read_identity(backup))
+            services.start(tor_unit)
+            raise Fatal(problem + "; the previous identity was restored")
+        raise Fatal(problem)
     ok("now serving http://%s" % new["address"])
     if backup:
         info("previous identity backed up to %s (restore with 'onionlab identity import %s')"
@@ -403,6 +468,30 @@ def identity_cmd(args) -> int:
 
 
 # ======================================================================= update
+
+def _update_bridges(settings, state) -> list:
+    """Bridges for the update client: the configured lines in manual mode;
+    in auto mode, spares from the bundle that the service is not using (so
+    update traffic does not share the service's entry points), else the
+    service's own."""
+    mode = settings.bridges_mode
+    if mode == "none":
+        return []
+    if mode == "manual":
+        return bridges.select("manual", settings.bridge_lines)
+    service = state.get("bridges", [])
+    bundle = offline.stage(None, Distro())
+    if bundle is not None and bundle.bridges:
+        exclude = bridges.bad_keys(state) + [bridges.key(l) for l in service]
+        try:
+            return bridges.select("auto", [], exclude, bundle.bridges)
+        except Fatal:
+            pass
+    if not service:
+        raise Fatal("bridges are configured but none are recorded; run "
+                    "'onionlab check --heal' or re-run install.sh")
+    return service
+
 
 def _apply_updates(pk, settings, args) -> None:
     pk.upgrade(["tor", "deb.torproject.org-keyring", "lyrebird", "obfs4proxy", "obfs4"])
@@ -435,10 +524,12 @@ def update(args) -> int:
     if settings.host("updates_via_tor"):
         from .torclient import tor_proxy
         try:
-            lines = state.get("bridges", []) if settings.bridges_mode != "none" else []
-            if settings.bridges_mode != "none" and not lines:
-                raise Fatal("bridges are configured but none are recorded; run "
-                            "'onionlab check --heal' or re-run install.sh")
+            if distro.family not in ("deb", "rpm") and services.kind != "systemd":
+                # Only apt and dnf take an explicit proxy we control; elsewhere
+                # only systemd's network confinement could stop a direct fetch.
+                raise Fatal("updates through Tor are supported here only with apt or dnf, or "
+                            "under systemd; update manually through Tor")
+            lines = _update_bridges(settings, state)
             with tor_proxy(tor.tor_binary(), lines, services.kind == "systemd") as proxy:
                 pk = Packages(distro, state, proxy=proxy)
                 try:
@@ -465,18 +556,26 @@ def uninstall(args) -> int:
     _require_root()
     state = load_state()
     services = Services()
-    if not args.yes and sys.stdin.isatty():
+    if not args.yes:
+        if not sys.stdin.isatty():
+            raise Fatal("refusing to uninstall non-interactively without --yes")
         what = "everything including the onion identity and accounts database" if args.purge \
             else "onionlab (keeping the onion identity and accounts database)"
         if not input("Remove %s? [y/N] " % what).strip().lower().startswith("y"):
             raise Fatal("aborted")
 
-    # services
+    # services: stop the periodic jobs first (and any run in progress: an
+    # update transaction or watchdog repair must not race the removal).
     if services.kind == "systemd":
-        for unit in (TIMER_WATCHDOG, TIMER_UPDATE, UNIT_APP, UNIT_TOR, UNIT_FIREWALL):
+        for unit in (TIMER_WATCHDOG, TIMER_UPDATE, "onionlab-update.service",
+                     "onionlab-watchdog.service", "onionlab-update-tor.service",
+                     UNIT_APP, UNIT_TOR, UNIT_FIREWALL):
             services.disable(unit, now=True)
+        run(["systemctl", "stop", "onionlab-update-tor.service"], check=False)
         for unit in SYSTEMD_UNITS:
             remove_path("/etc/systemd/system/" + unit)
+            # Drop-in directories (container compatibility) go with the unit.
+            remove_path("/etc/systemd/system/" + unit + ".d")
         services.daemon_reload()
         run(["systemctl", "reset-failed"] + list(SYSTEMD_UNITS), check=False)
     else:
@@ -485,8 +584,17 @@ def uninstall(args) -> int:
             remove_path("/etc/init.d/" + name)
         for path in OPENRC_PERIODIC:
             remove_path(path)
+    from .torclient import unguard
+    unguard()
     host.remove_firewall()
     host.unharden_sshd(services)
+    # onionlab turned on time synchronisation only if nothing provided it.
+    enabled_time = state.get("enabled_time_service")
+    if enabled_time:
+        unit = enabled_time + ".service" if services.kind == "systemd" else enabled_time
+        if services.exists(unit):
+            services.disable(unit, now=True)
+            info("switched %s back off (onionlab had enabled it)" % enabled_time)
     from . import hardening
     hardening.remove(services, state)
     info("services, firewall and SSH drop-in removed")
@@ -503,10 +611,35 @@ def uninstall(args) -> int:
     if services.kind == "systemd":
         for unit in state.get("masked_units", []):
             run(["systemctl", "unmask", unit], check=False)
-        for unit in state.get("disabled_updaters", []):
+    # A system tor onionlab stopped at install comes back as it was.
+    for entry in state.get("stopped_system_tor", []):
+        if services.kind == "systemd":
+            run(["systemctl", "unmask", entry["unit"]], check=False)
+        if entry.get("enabled"):
+            services.enable(entry["unit"])
+        if entry.get("active"):
+            services.start(entry["unit"])
+        info("restored the distribution's own tor (%s)" % entry["unit"])
+    # onionlab's Tor repository source goes BEFORE the native update timers
+    # come back: a timer that fires at once must not fetch from it directly.
+    if state.get("tor_repo"):
+        try:
+            Packages(Distro(), state).remove_tor_repo()
+            state.pop("tor_repo", None)
+        except Fatal as exc:
+            warn(str(exc))
+    if services.kind == "systemd":
+        from .install import DIRECT_UPDATERS
+        # Older versions kept updaters in the same list as the tor units.
+        updaters = list(state.get("disabled_updaters", [])) + [
+            u for u in state.get("disabled_units", []) if u in DIRECT_UPDATERS]
+        for unit in dict.fromkeys(updaters):
             if services.exists(unit):
                 services.enable(unit, now=True)
                 info("re-enabled %s" % unit)
+    if state.get("enabled_crond"):
+        services.disable("crond", now=True)
+        info("switched crond back off (onionlab had enabled it)")
 
     # files
     for path in (LIB_DIR, CLI_PATH, ETC_DIR, TOR_RUN_DIR, LOG_DIR):
@@ -523,7 +656,8 @@ def uninstall(args) -> int:
 
     host.selinux_teardown(state)
     remove_path(UPDATE_DIR)
-    for name in state.get("users_created", [TOR_USER, APP_USER]):
+    # Only accounts onionlab recorded creating: without that record, nobody.
+    for name in state.get("users_created", []):
         if which("userdel"):
             run(["userdel", name], check=False)       # also drops the user group
             if which("groupdel"):
@@ -535,12 +669,10 @@ def uninstall(args) -> int:
         run(["groupdel", "onionlab-web"] if which("groupdel") else ["delgroup", "onionlab-web"],
             check=False)
 
-    # packages and repository
+    # packages
     try:
         distro = Distro()
         pk = Packages(distro, state)
-        if state.get("tor_repo"):
-            pk.remove_tor_repo()
         if args.remove_packages and state.get("packages_added"):
             added = list(reversed(state["packages_added"]))
             removed = pk.remove(added)
@@ -561,12 +693,24 @@ def uninstall(args) -> int:
         remove_path(STATE_DIR)
     else:
         for name in os.listdir(STATE_DIR) if os.path.isdir(STATE_DIR) else []:
-            if not name.startswith("identity-backup-"):
+            # The lock keeps its inode (we hold it; others must queue on it).
+            if not name.startswith("identity-backup-") and name != "lock":
                 remove_path(os.path.join(STATE_DIR, name))
     if provenance:
         save_state(provenance)
-    elif os.path.isdir(STATE_DIR) and not os.listdir(STATE_DIR):
+    elif os.path.isdir(STATE_DIR) and set(os.listdir(STATE_DIR)) <= {"lock"}:
         remove_path(STATE_DIR)
+    # Verify the end state instead of assuming it.
+    left = [p for p in (LIB_DIR, CLI_PATH, ETC_DIR, SSHD_DROPIN_PATH) if os.path.lexists(p)]
+    if services.kind == "systemd":
+        left += [u for u in SYSTEMD_UNITS if os.path.lexists("/etc/systemd/system/" + u)]
+    if host.firewall_loaded():
+        left.append("firewall table inet onionlab")
+    from . import hardening
+    left += [p for p in (hardening.SYSCTL_PATH, hardening.COREDUMP_PATH, hardening.JOURNALD_PATH)
+             if os.path.lexists(p)]
+    if left:
+        raise Fatal("uninstall left these behind: %s" % ", ".join(left))
     ok("onionlab uninstalled")
     return 0
 

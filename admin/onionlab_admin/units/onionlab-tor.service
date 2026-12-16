@@ -17,7 +17,8 @@ ExecStart=@TOR@ --defaults-torrc /dev/null -f /etc/onionlab/torrc --RunAsDaemon 
 ExecReload=@PYTHON@ -I -B -c "import sys; sys.path.insert(0, '/usr/local/lib/onionlab'); from onionlab_admin.tor import main_verify; main_verify()" @TOR@
 ExecReload=/bin/kill -HUP $MAINPID
 KillSignal=SIGINT
-TimeoutStartSec=120
+# Bootstrapping through bridges can take several minutes.
+TimeoutStartSec=300
 TimeoutStopSec=30
 Restart=on-failure
 RestartSec=5s

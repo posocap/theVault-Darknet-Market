@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import contextlib
-import fcntl
 import os
 import argparse
 import sys
 import traceback
 
 from . import __version__
-from .common import LOG_DIR, STATE_DIR, Fatal, error
+from .common import LOG_DIR, Fatal, error, exclusive
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -43,6 +41,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-direct", action="store_true",
                    help="install without an offline bundle (this server then downloads "
                         "packages and bridges itself, visibly to its provider)")
+    p.add_argument("--allow-old-bundle", action="store_true",
+                   help="accept a bundle older than 180 days or than the last one installed")
+    p.add_argument("--stop-system-tor", action="store_true",
+                   help="stop and mask the distribution's own tor (restored on uninstall)")
+    p.add_argument("--purge-old-logs", action="store_true",
+                   help="delete system logs that were written to disk before installing")
+    p.add_argument("--public", action="store_true",
+                   help="confirm that an existing service with no client keys is public")
     p.add_argument("--allow-weaker", action="store_true",
                    help="install even where the full protection is impossible (containers "
                         "without sandboxing, OpenRC, no firewall); the gaps are listed")
@@ -97,22 +103,6 @@ def build_parser() -> argparse.ArgumentParser:
 MUTATING = ("install", "check", "client-auth", "update", "identity", "uninstall")
 
 
-@contextlib.contextmanager
-def exclusive(wait: bool):
-    # In the root-only state directory: writable inside the watchdog's sandbox.
-    os.makedirs(STATE_DIR, 0o700, exist_ok=True)
-    fd = os.open(os.path.join(STATE_DIR, "lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
-        except BlockingIOError:
-            yield False
-            return
-        yield True
-    finally:
-        os.close(fd)
-
-
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     if os.geteuid() == 0 and args.command != "uninstall":
@@ -130,9 +120,10 @@ def main(argv=None) -> int:
         "uninstall": ops.uninstall,
     }
     try:
-        if args.command in MUTATING and os.geteuid() == 0:
-            background = args.command in ("check", "update") and getattr(args, "auto", False) \
-                or (args.command == "check" and getattr(args, "quiet", False))
+        # check takes the lock itself, only around repairs (its health and
+        # firewall checks must run even while an update holds it).
+        if args.command in MUTATING and args.command != "check" and os.geteuid() == 0:
+            background = args.command == "update" and getattr(args, "auto", False)
             with exclusive(wait=not background) as held:
                 if not held:
                     return 0    # another onionlab operation is running; try next time

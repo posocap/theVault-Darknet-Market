@@ -11,11 +11,14 @@
 from __future__ import annotations
 
 import glob
+import hashlib
+import fnmatch
 import grp
 import ipaddress
 import os
 import pwd
 import re
+import tempfile
 import socket
 import struct
 
@@ -41,27 +44,78 @@ def _decode_addr(hex_addr: str):
 
 
 def _socket_owners() -> dict:
-    """inode -> (pid, comm). Needs root to see other users' processes."""
+    """inode -> (pid, comm, exe, uid). Needs root to see other users'
+    processes. comm is only for display (any process can set it); decisions
+    use the executable path and the owning uid."""
     owners = {}
     for fd_dir in glob.glob("/proc/[0-9]*/fd"):
         pid = fd_dir.split("/")[2]
         try:
             with open("/proc/%s/comm" % pid, encoding="utf-8", errors="replace") as fh:
                 comm = fh.read().strip()
+            try:
+                exe = os.readlink("/proc/%s/exe" % pid)
+            except OSError:
+                exe = ""
+            uid = os.stat("/proc/%s" % pid).st_uid
             for fd in os.listdir(fd_dir):
                 try:
                     target = os.readlink(os.path.join(fd_dir, fd))
                 except OSError:
                     continue
                 if target.startswith("socket:["):
-                    owners.setdefault(target[8:-1], (int(pid), comm))
+                    owners.setdefault(target[8:-1], (int(pid), comm, exe, uid))
         except OSError:
             continue
     return owners
 
 
+def is_sshd(sock: dict) -> bool:
+    """An OpenSSH server process (sshd, or sshd-session/sshd-auth since 9.8),
+    judged by its executable and uid, not by its (forgeable) name."""
+    return sock.get("uid") == 0 and os.path.basename(sock.get("exe", "")).split(" ")[0] in (
+        "sshd", "sshd-session", "sshd-auth")
+
+
+def is_tor(sock: dict) -> bool:
+    return os.path.basename(sock.get("exe", "")).split(" ")[0] == "tor"
+
+
+def udp_sockets():
+    """Yield dicts like tcp_sockets() for bound UDP sockets."""
+    owners = _socket_owners()
+    for table in ("/proc/net/udp", "/proc/net/udp6"):
+        try:
+            with open(table, encoding="ascii") as fh:
+                next(fh)
+                for line in fh:
+                    cols = line.split()
+                    if cols[3] != "07":          # unconnected (listening)
+                        continue
+                    ip, port = _decode_addr(cols[1])
+                    pid, comm, exe, uid = owners.get(cols[9], (None, "?", "", None))
+                    yield {"ip": ip, "port": port, "comm": comm, "pid": pid, "exe": exe,
+                           "uid": uid}
+        except OSError:
+            continue
+
+
+# DHCP clients and DHCPv6: needed to keep the VPS's own address.
+UDP_EXPECTED = {68, 546}
+
+
+def public_udp_listeners(allowed: set) -> list:
+    seen, result = set(), []
+    for sock in udp_sockets():
+        if is_public(sock["ip"]) and sock["port"] not in UDP_EXPECTED \
+                and sock["port"] not in allowed and sock["port"] not in seen:
+            seen.add(sock["port"])
+            result.append(sock)
+    return sorted(result, key=lambda s: s["port"])
+
+
 def tcp_sockets(states=(TCP_LISTEN,)):
-    """Yield dicts {ip, port, state, comm, pid} for TCP sockets in ``states``."""
+    """Yield dicts {ip, port, state, comm, pid, exe, uid} for TCP sockets."""
     owners = _socket_owners()
     for table in ("/proc/net/tcp", "/proc/net/tcp6"):
         try:
@@ -72,8 +126,9 @@ def tcp_sockets(states=(TCP_LISTEN,)):
                     if cols[3] not in states:
                         continue
                     ip, port = _decode_addr(cols[1])
-                    pid, comm = owners.get(cols[9], (None, "?"))
-                    yield {"ip": ip, "port": port, "state": cols[3], "comm": comm, "pid": pid}
+                    pid, comm, exe, uid = owners.get(cols[9], (None, "?", "", None))
+                    yield {"ip": ip, "port": port, "state": cols[3], "comm": comm, "pid": pid,
+                           "exe": exe, "uid": uid}
         except OSError:
             continue
 
@@ -102,7 +157,7 @@ def public_listeners() -> list:
     activated = None
     seen, result = set(), []
     for sock in tcp_sockets():
-        if sock["comm"] == "systemd" and sock["pid"] == 1:
+        if sock["pid"] == 1:
             if activated is None:
                 activated = _socket_units()
             sock["comm"] = activated.get(sock["port"], "systemd").replace(".service", "")
@@ -151,24 +206,58 @@ def ssh_ports() -> set:
     the port of the session this installer runs in."""
     ports = {int(p) for p in sshd_effective().get("port", []) if p.isdigit()}
     for sock in tcp_sockets((TCP_LISTEN, TCP_ESTABLISHED)):
-        if sock["comm"].startswith("sshd") and is_public(sock["ip"]):
+        if is_sshd(sock) and is_public(sock["ip"]):
             ports.add(sock["port"])
     for sock in public_listeners():   # socket-activated sshd (Ubuntu's ssh.socket)
         if sock["comm"] in ("ssh", "sshd") or sock["comm"].startswith(("ssh@", "sshd@")):
             ports.add(sock["port"])
-    conn = os.environ.get("SSH_CONNECTION", "").split()
-    if len(conn) == 4 and conn[3].isdigit():
-        ports.add(int(conn[3]))
+    conn = _ssh_connection()
+    if conn:
+        ports.add(conn[1])
     return ports
 
 
-def admin_users() -> list:
-    names = {"root"}
-    for group in ("sudo", "wheel", "admin"):
+ADMIN_GROUPS = ("sudo", "wheel", "admin")
+PUBKEY_RE = re.compile(r"(?:^|\s)((?:ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-nistp(?:256|384|521)|"
+                       r"sk-(?:ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com))\s+"
+                       r"([A-Za-z0-9+/]{60,}={0,3})(?:\s|$)")
+# Key options under which a key does not give its holder a normal shell.
+NOT_A_LOGIN = ("cert-authority", "command=", "from=")
+
+
+def _sudoers_users() -> set:
+    """Users granted ALL in sudoers (sudo skips sudoers.d names with '.' or '~')."""
+    names = set()
+    files = ["/etc/sudoers"]
+    if os.path.isdir("/etc/sudoers.d"):
+        files += [os.path.join("/etc/sudoers.d", n) for n in sorted(os.listdir("/etc/sudoers.d"))
+                  if "." not in n and not n.endswith("~")]
+    for path in files:
         try:
-            names.update(grp.getgrnam(group).gr_mem)
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    m = re.match(r"^\s*([a-z_][a-z0-9_.-]*)\s+\S+\s*=\s*\(?\s*(ALL|root)\b", line)
+                    if m and m.group(1) not in ("Defaults", "Host_Alias", "User_Alias",
+                                                "Cmnd_Alias", "Runas_Alias"):
+                        names.add(m.group(1))
+        except OSError:
+            continue
+    return names
+
+
+def admin_users() -> list:
+    """root, members of the admin groups (supplementary or primary) and
+    users granted ALL in sudoers."""
+    names, gids = {"root"}, set()
+    for group in ADMIN_GROUPS:
+        try:
+            gr = grp.getgrnam(group)
         except KeyError:
             continue
+        names.update(gr.gr_mem)
+        gids.add(gr.gr_gid)
+    names.update(pw.pw_name for pw in pwd.getpwall() if pw.pw_gid in gids)
+    names.update(_sudoers_users())
     users = []
     for name in sorted(names):
         try:
@@ -178,65 +267,154 @@ def admin_users() -> list:
     return users
 
 
-KEY_LINE_RE = re.compile(r"(^|\s)(ssh-(ed25519|rsa|dss)|ecdsa-sha2-\S+|sk-\S+)\s+[A-Za-z0-9+/=]{40,}")
+def _user_groups(pw) -> set:
+    groups = {g.gr_name for g in grp.getgrall() if pw.pw_name in g.gr_mem}
+    try:
+        groups.add(grp.getgrgid(pw.pw_gid).gr_name)
+    except KeyError:
+        pass
+    return groups
+
+
+def _locked(name: str) -> bool:
+    try:
+        with open("/etc/shadow", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                fields = line.split(":")
+                if fields[0] == name and len(fields) > 1:
+                    return fields[1].startswith("!")
+    except OSError:
+        pass
+    return False
+
+
+def _first(conf: dict, key: str, default: str = "") -> str:
+    return (conf.get(key) or [default])[0]
+
+
+def account_can_log_in(pw, conf: dict) -> bool:
+    """Would sshd let this account in at all (ignoring the key)?"""
+    if os.path.basename(pw.pw_shell or "") in ("nologin", "false", ""):
+        return False
+    if pw.pw_name == "root" and _first(conf, "permitrootlogin", "prohibit-password").lower() in (
+            "no", "forced-commands-only"):
+        return False
+    if _locked(pw.pw_name) and _first(conf, "usepam", "no").lower() != "yes":
+        return False                  # without PAM, sshd refuses locked accounts
+    groups = _user_groups(pw)
+
+    def matches(patterns, name):
+        return any(fnmatch.fnmatch(name, p.split("@", 1)[0]) for p in patterns)
+
+    def values(key):
+        return [v for line in conf.get(key, []) for v in line.split()]
+    if matches(values("denyusers"), pw.pw_name):
+        return False
+    if any(matches(values("denygroups"), g) for g in groups):
+        return False
+    if values("allowusers") and not matches(values("allowusers"), pw.pw_name):
+        return False
+    if values("allowgroups") and not any(matches(values("allowgroups"), g) for g in groups):
+        return False
+    return True
+
+
+def _key_file_safe(path: str, pw) -> bool:
+    """sshd's StrictModes (auth_secure_path): the file and each directory up
+    to the home directory (or / outside it) must be owned by the user or
+    root and not writable by group or others."""
+    home = os.path.realpath(pw.pw_dir)
+    current = os.path.realpath(path)
+    while True:
+        try:
+            st = os.stat(current)
+        except OSError:
+            return False
+        if st.st_uid not in (0, pw.pw_uid) or st.st_mode & 0o022:
+            return False
+        if current in (home, "/"):
+            return True
+        current = os.path.dirname(current)
+
+
+def _revoked(key: str, conf: dict) -> bool:
+    revoked = _first(conf, "revokedkeys", "none")
+    if revoked.lower() == "none" or not os.path.exists(revoked):
+        return False
+    keygen = which("ssh-keygen")
+    if not keygen:
+        return True                       # cannot check: do not count the key
+    with tempfile.NamedTemporaryFile("w", suffix=".pub") as tmp:
+        tmp.write(key + "\n")
+        tmp.flush()
+        out = run([keygen, "-Q", "-f", revoked, tmp.name], check=False)
+    return out.returncode != 0 or "REVOKED" in out.stdout
+
+
+def _key_files(pw, conf: dict) -> list:
+    patterns = []
+    for value in conf.get("authorizedkeysfile", [".ssh/authorized_keys .ssh/authorized_keys2"]):
+        patterns.extend(value.split())
+    paths = []
+    for pattern in patterns:
+        path = pattern.replace("%h", pw.pw_dir).replace("%u", pw.pw_name).replace("%%", "%")
+        if not path.startswith("/"):
+            path = os.path.join(pw.pw_dir, path)
+        paths.append(path)
+    return paths
+
+
+def login_keys(pw, conf: dict) -> list:
+    """'type base64' of keys that give this account a normal SSH login:
+    not comments, CA lines, forced-command or address-restricted keys, not
+    revoked, in files sshd's StrictModes accepts."""
+    strict = _first(conf, "strictmodes", "yes").lower() == "yes"
+    keys = []
+    for path in _key_files(pw, conf):
+        if strict and not _key_file_safe(path, pw):
+            continue
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                lines = fh.readlines()
+        except OSError:
+            continue
+        for line in lines:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            m = PUBKEY_RE.search(line)
+            if not m:
+                continue
+            options = line[:m.start()].lower()
+            if any(opt in options for opt in NOT_A_LOGIN):
+                continue
+            key = "%s %s" % (m.group(1), m.group(2))
+            if not _revoked(key, conf):
+                keys.append(key)
+    return keys
 
 
 def admins_with_keys(conf: dict) -> list:
-    """Admin accounts that have at least one usable authorized key.
+    """Admin accounts that sshd would let in with at least one usable key.
 
     Returns [] if keys are supplied by an AuthorizedKeysCommand we cannot
     evaluate (then we must not assume key access exists)."""
     if any(v.lower() != "none" for v in conf.get("authorizedkeyscommand", ["none"])):
         return []
-    patterns = []
-    for value in conf.get("authorizedkeysfile", [".ssh/authorized_keys .ssh/authorized_keys2"]):
-        patterns.extend(value.split())
-    found = []
-    for user in admin_users():
-        for pattern in patterns:
-            path = pattern.replace("%h", user.pw_dir).replace("%u", user.pw_name).replace("%%", "%")
-            if not path.startswith("/"):
-                path = os.path.join(user.pw_dir, path)
-            try:
-                with open(path, encoding="utf-8", errors="replace") as fh:
-                    if any(KEY_LINE_RE.search(l) and not l.lstrip().startswith("#") for l in fh):
-                        found.append(user.pw_name)
-                        break
-            except OSError:
-                continue
-    return found
+    return [pw.pw_name for pw in admin_users()
+            if account_can_log_in(pw, conf) and login_keys(pw, conf)]
 
 
 def admin_public_keys() -> list:
-    """'type base64' of every key in the administrators' authorized_keys
-    files (as sshd resolves them). Used to verify signed package bundles."""
+    """Keys of administrators who can log in, used to verify signed package
+    bundles (the same people who could install by hand)."""
     conf = sshd_effective() if sshd_binary() else {}
-    patterns = []
-    for value in conf.get("authorizedkeysfile", [".ssh/authorized_keys .ssh/authorized_keys2"]):
-        patterns.extend(value.split())
     keys = []
-    for user in admin_users():
-        for pattern in patterns:
-            path = pattern.replace("%h", user.pw_dir).replace("%u", user.pw_name).replace("%%", "%")
-            if not path.startswith("/"):
-                path = os.path.join(user.pw_dir, path)
-            try:
-                with open(path, encoding="utf-8", errors="replace") as fh:
-                    lines = fh.readlines()
-            except OSError:
-                continue
-            for line in lines:
-                if line.lstrip().startswith("#"):
-                    continue
-                m = PUBKEY_RE.search(line)
-                if m and "cert-authority" not in line[:m.start()]:
-                    keys.append("%s %s" % (m.group(1), m.group(2)))
+    for pw in admin_users():
+        if conf and not account_can_log_in(pw, conf):
+            continue
+        keys.extend(login_keys(pw, conf))
     return list(dict.fromkeys(keys))
-
-
-PUBKEY_RE = re.compile(r"(?:^|\s)((?:ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-nistp(?:256|384|521)|"
-                       r"sk-(?:ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com))\s+"
-                       r"([A-Za-z0-9+/]+={0,3})(?:\s|$)")
 
 
 # Hybrid post-quantum key exchanges, best first. Each pairs a PQ KEM with
@@ -281,7 +459,10 @@ def harden_sshd(services: Services, state: dict) -> None:
     lines = ["# Managed by onionlab; removed by 'onionlab uninstall'.",
              "AuthenticationMethods publickey", "PubkeyAuthentication yes",
              "PasswordAuthentication no", "KbdInteractiveAuthentication no",
-             "PermitEmptyPasswords no", "PermitRootLogin prohibit-password",
+             "PermitEmptyPasswords no",
+             # Never loosen a stricter existing root policy.
+             "PermitRootLogin %s" % ("no" if _first(conf, "permitrootlogin").lower() == "no"
+                                     else "prohibit-password"),
              "X11Forwarding no", "MaxAuthTries 4", "LoginGraceTime 30"]
     pq = pq_kex_supported()
     # '^' moves these to the front of sshd's default list: PQ is preferred,
@@ -305,13 +486,82 @@ def harden_sshd(services: Services, state: dict) -> None:
     state["sshd_dropin"] = True
     if not _reload_sshd(services):
         raise Fatal("sshd did not accept a reload; key-only SSH is not in effect")
-    effective = sshd_effective()
-    methods = effective.get("authenticationmethods", ["?"])[0]
-    if methods != "publickey" or effective.get("passwordauthentication", ["?"])[0] != "no":
-        raise Fatal("sshd still allows non-key logins (an earlier file in "
-                    "/etc/ssh/sshd_config.d/ wins: sshd uses the first value it reads); remove "
-                    "that setting and re-run")
+    # 1. The configuration, as it applies to every admin from here and from
+    #    the address this install runs over (Match blocks included).
+    addrs = ["127.0.0.1"]
+    conn = _ssh_connection()
+    if conn:
+        addrs.append(conn[0])
+    for user in keyed:
+        for addr in addrs:
+            ctx = run([binary, "-T", "-C", "user=%s,host=localhost,addr=%s" % (user, addr)],
+                      check=False)
+            eff = {}
+            for line in ctx.stdout.splitlines():
+                key, _, value = line.partition(" ")
+                eff.setdefault(key.lower(), value.strip())
+            if ctx.returncode != 0 or eff.get("authenticationmethods") != "publickey" \
+                    or eff.get("passwordauthentication") != "no" \
+                    or eff.get("kbdinteractiveauthentication", "no") != "no":
+                raise Fatal("sshd would still allow non-key logins for %s from %s (an earlier "
+                            "file in /etc/ssh/sshd_config.d/ or a Match block wins); remove that "
+                            "setting and re-run" % (user, addr))
+    # 2. The running daemon itself: ask it which login methods it offers.
+    offered = running_sshd_methods(keyed[0])
+    if offered is None:
+        warn("could not ask the running sshd which login methods it offers (no ssh client "
+             "or no local listener); its configuration was verified instead")
+    elif offered != {"publickey"}:
+        raise Fatal("the running sshd still offers %s; it did not apply the key-only "
+                    "configuration (restart it, or check for a second sshd)"
+                    % ", ".join(sorted(offered)))
     ok("SSH: key-only login enforced (keys found for: %s)" % ", ".join(keyed))
+
+
+def _ssh_connection():
+    """(client address, server port) of the session this runs in, if it is a
+    real sshd session (the variable is only trusted when a matching sshd
+    connection exists)."""
+    conn = os.environ.get("SSH_CONNECTION", "").split()
+    if len(conn) != 4 or not conn[3].isdigit():
+        return None
+    try:
+        ipaddress.ip_address(conn[0])
+    except ValueError:
+        return None
+    port = int(conn[3])
+    for sock in tcp_sockets((TCP_ESTABLISHED,)):
+        if sock["port"] == port and is_sshd(sock):
+            return conn[0], port
+    return None
+
+
+def running_sshd_methods(user: str):
+    """The authentication methods the running sshd offers (set), by trying
+    the 'none' method against it locally; None if that cannot be done."""
+    ssh = which("ssh")
+    if not ssh:
+        return None
+    targets = []
+    for sock in tcp_sockets((TCP_LISTEN,)):
+        if is_sshd(sock) or sock["pid"] == 1:
+            if sock["pid"] != 1 or sock["port"] in ssh_ports():
+                ip = sock["ip"]
+                host_ip = "127.0.0.1" if (ip.is_unspecified or ip.is_loopback) else str(ip)
+                targets.append((host_ip, sock["port"]))
+    if not targets:
+        targets = [("127.0.0.1", p) for p in sorted(ssh_ports())]
+    offered = set()
+    for host_ip, port in dict.fromkeys(targets):
+        out = run([ssh, "-v", "-F", "/dev/null", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+                   "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+                   "-o", "PreferredAuthentications=none", "-o", "IdentitiesOnly=yes",
+                   "-o", "IdentityFile=/dev/null", "-p", str(port),
+                   "%s@%s" % (user, host_ip), "true"], check=False, timeout=20)
+        for line in (out.stderr or "").splitlines():
+            if "Authentications that can continue:" in line:
+                offered.update(m.strip() for m in line.split(":", 2)[-1].split(","))
+    return offered or None
 
 
 def unharden_sshd(services: Services) -> None:
@@ -367,7 +617,7 @@ def relay_signals() -> list:
     """Evidence that this host runs a public Tor relay."""
     signals = []
     for sock in public_listeners():
-        if sock["comm"] == "tor":
+        if is_tor(sock):
             signals.append("a tor process listens publicly on port %d (ORPort/DirPort)" % sock["port"])
     candidates = ["/etc/tor/torrc"] + glob.glob("/etc/tor/torrc.d/*") + glob.glob("/etc/torrc.d/*") \
         + glob.glob("/etc/tor/instances/*/torrc")
@@ -433,17 +683,36 @@ def render_firewall(ssh: set, allowed: list) -> str:
         app_uid = pwd.getpwnam(APP_USER).pw_uid
     except KeyError:
         app_uid = None
+    # Only these accounts may send traffic off this machine: root (system
+    # tools), tor and the update client, apt's downloader, and the clock.
+    # Any other local account - a compromised web app above all - cannot
+    # reach the clearnet (which would reveal this server's address).
+    egress = sorted({0} | {u for u in (_uid(n) for n in EGRESS_USERS) if u is not None})
+    rules += ["  chain output {",
+              "    type filter hook output priority filter - 5; policy accept;",
+              "    oifname \"lo\" accept"]
     if app_uid is not None:
-        # The web app talks to tor over a Unix socket and needs no IP at all:
-        # even compromised, it cannot reach the clearnet (which would reveal
-        # this server's address) or local services. Enforced here for every
-        # init system, in addition to systemd's PrivateNetwork.
-        rules += ["  chain output {",
-                  "    type filter hook output priority filter - 5; policy accept;",
-                  "    meta skuid %d reject" % app_uid,
-                  "  }"]
+        # The app talks to tor over a Unix socket: not even loopback IP.
+        rules.append("    meta skuid %d reject" % app_uid)
+    rules += ["    meta skuid != { %s } reject" % ", ".join(map(str, egress)),
+              "  }",
+              # Not a router: nothing is forwarded.
+              "  chain forward {",
+              "    type filter hook forward priority filter - 5; policy drop;",
+              "  }"]
     rules += ["}", ""]
     return "\n".join(rules)
+
+
+EGRESS_USERS = ("onionlab-tor", "onionlab-upd", "_apt", "chrony", "_chrony", "ntp", "ntpsec",
+                "systemd-timesync", "systemd-network", "systemd-resolve", "dhcpcd")
+
+
+def _uid(name: str):
+    try:
+        return pwd.getpwnam(name).pw_uid
+    except KeyError:
+        return None
 
 
 def nft_binary() -> str | None:
@@ -463,6 +732,23 @@ def firewall_loaded() -> bool:
     return bool(nft) and run([nft, "list", "table", "inet", "onionlab"], check=False).returncode == 0
 
 
+def _firewall_digest():
+    nft = nft_binary()
+    if not nft:
+        return None
+    out = run([nft, "-s", "list", "table", "inet", "onionlab"], check=False)
+    if out.returncode != 0:
+        return None
+    return hashlib.sha256(out.stdout.encode()).hexdigest()
+
+
+def firewall_intact(state: dict) -> bool:
+    """The table exists AND holds exactly the rules onionlab loaded (not just
+    a table of that name)."""
+    digest = _firewall_digest()
+    return digest is not None and digest == state.get("firewall_digest")
+
+
 def apply_firewall(services: Services, ssh: set, allowed: list, state: dict) -> None:
     nft = nft_binary()
     if not nft or not firewall_supported():
@@ -477,6 +763,7 @@ def apply_firewall(services: Services, ssh: set, allowed: list, state: dict) -> 
         raise Fatal("nftables rejected the generated ruleset: %s" % check.stderr.strip())
     run([nft, "-f", NFT_PATH])
     state["firewall"] = "applied"
+    state["firewall_digest"] = _firewall_digest()
     ok("firewall active: inbound default-deny; open TCP: %s%s"
        % (", ".join(map(str, sorted(ssh | {p for p, t in allowed if t == "tcp"}))) or "none",
           "; open UDP: " + ", ".join(str(p) for p, t in allowed if t == "udp")

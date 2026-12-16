@@ -21,8 +21,9 @@ python3 wizard.py bundle --target debian:13    # offline packages (needs podman 
 ```
 
 The **offline bundle** (`bundle/`) holds every package the server needs, for
-its exact distribution, version and CPU, so the server downloads nothing and
-its hosting provider never sees it fetch tor. It is built in a throwaway
+its exact distribution, version and CPU, so the server downloads nothing: its hosting provider does not
+see it fetch tor or contact torproject.org. (A provider that inspects the
+VM itself can still see what is installed; see AUDIT.md §1.) It is built in a throwaway
 container of the target system, through your local Tor if it is running
 (9050/9150, or `--proxy`), with a random set of everyday decoy packages
 downloaded in the same batch so the download seen here does not match the
@@ -36,6 +37,22 @@ On the server (copy the whole directory, bundle included, e.g. `scp -r` or
 sudo ./install.sh            # shows what it will do, asks once
 sudo ./install.sh -y -q      # unattended: prints only the onion URL
 ```
+
+The installer refuses anything that would weaken the protection unless
+you say so explicitly; each of these flags names what it accepts:
+
+| flag | accepts |
+|---|---|
+| `--allow-direct` | no offline bundle (the server downloads packages and bridges itself), or `bridges = none` (direct Tor connections) |
+| `--allow-weaker` | a system that cannot apply the full sandbox/firewall/log protection (containers, OpenRC, no nftables); the gaps are listed |
+| `--stop-system-tor` | stopping the distribution's own tor if it runs (restored on uninstall) |
+| `--public` | an existing service with no client keys and no recorded access mode is public |
+| `--allow-old-bundle` | a bundle older than 180 days, or older than the last one installed |
+| `--purge-old-logs` | deleting system logs written to disk before installing |
+
+SSH must already accept your key: the installer never allows password logins
+and stops before changing anything if no administrator has a usable key.
+Bundles must be signed with the SSH key you log in with (the wizard does it).
 
 The installer is idempotent: re-run it after changing `config/onionlab.ini`
 or `site/` to apply the changes. It keeps the same onion address.
@@ -69,9 +86,18 @@ publicly); if it cannot, nothing is published.
 
 ## Vanity addresses and identity backups
 
-Generate a vanity key **on your own computer** with
-[mkp224o](https://github.com/cathugger/mkp224o) (e.g. `mkp224o -n 1 -d keys mysite`),
-copy the resulting `mysite….onion/` directory to the server, then:
+Generate a vanity key **on your own computer** (never on the server):
+
+```sh
+python3 wizard.py vanity mysite      # keys land in ./identity/mysite….onion/ (mode 0700)
+```
+
+This builds [mkp224o](https://github.com/cathugger/mkp224o) 1.7.0 in a throwaway
+container (no compiler needed), downloading it through your local Tor and
+refusing it unless it matches a pinned SHA-256 (the release is signed by its
+author, key `5ADE4BE94F65E3C9BCBDD7D89BADDA2DAF6F01A8`). Each extra character
+takes about 32 times longer: 6 characters take minutes, 7 about an hour, 8 a
+day or more. Copy the resulting directory to the server, then:
 
 ```sh
 sudo ./install.sh --identity ./mysite….onion/       # at install time, or later:
@@ -118,8 +144,8 @@ would fetch directly; `onionlab uninstall` turns them back on.
 |------|------|---------|
 | tor | a **dedicated instance** (`onionlab-tor`): own user, data dir, unix control socket; `SocksPort 0` — it only hosts the service. The distribution's tor and `/etc/tor` are never touched. On Debian/Ubuntu tor comes from deb.torproject.org (signing key fingerprint verified). | `--no-tor-repo` |
 | DoS | intro-point rate limits, proof-of-work defense (tor ≥ 0.4.8), per-circuit stream limits, per-circuit HTTP rate limits, bounded connections, slowloris deadlines | `[tor]`, `[app]` in onionlab.ini |
-| app | runs as `onionlab-app` on 127.0.0.1 only, systemd sandbox that **blocks all non-loopback network access** | — |
-| firewall | nftables table `inet onionlab`: inbound default-deny, SSH stays open (configured ports and your current session's port are detected). Refuses to run if other public services would be cut off. | `--no-firewall`, `--allow-port` |
+| app | runs as `onionlab-app` on a Unix socket only tor can open (no TCP port), with **no network access at all** (systemd `PrivateNetwork` plus a firewall rule for its uid) | — |
+| firewall | nftables table `inet onionlab`: inbound default-deny, SSH stays open (configured ports and your current session's port are detected); no forwarding; only system accounts (root, tor, the update client, apt, time sync) may send traffic off the machine. Refuses to run if other public TCP/UDP services would be cut off. | `--no-firewall`, `--allow-port` |
 | SSH | key-only logins, always (`AuthenticationMethods publickey`; passwords and keyboard-interactive off); the installer refuses to run until an admin has an authorized key; validated with `sshd -t`; post-quantum key exchange preferred | — |
 | updates | daily: tor upgrade + the distribution's security updates; tor restarted when upgraded | `--no-auto-updates` |
 | time | enables chrony if no time sync runs (tor needs a correct clock) | `--no-time-sync` |
@@ -132,7 +158,7 @@ would fetch directly; `onionlab uninstall` turns them back on.
   network access at all.
 - Health checks never connect to the service through Tor (self-connections
   form a recognizable circuit pattern); they use tor's control socket and
-  loopback only.
+  the app's local socket only.
 - Anything else listening publicly on the server shares its IP address
   with the service. `onionlab status` warns about such listeners.
 - Post-quantum: SSH prefers hybrid ML-KEM/NTRU Prime key exchange where

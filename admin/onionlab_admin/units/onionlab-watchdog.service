@@ -11,7 +11,8 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectHome=yes
 ProtectSystem=strict
-ReadWritePaths=/var/lib/onionlab -/run/onionlab-log
+# /etc/onionlab: only to rewrite torrc (spare bridges) and the firewall file.
+ReadWritePaths=/var/lib/onionlab -/run/onionlab-log /etc/onionlab
 IPAddressDeny=any
 IPAddressAllow=localhost
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK

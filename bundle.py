@@ -31,12 +31,14 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "admin"))
@@ -65,7 +67,8 @@ NEEDED = {
     "rpm": ["tor", "openssl", "ca-certificates", "nftables", "chrony", "python3",
             "policycoreutils-python-utils"],
 }
-OPTIONAL = {"deb": ["lyrebird", "obfs4proxy"], "rpm": ["lyrebird", "obfs4"]}
+OPTIONAL = {"deb": ["lyrebird", "obfs4proxy", "policycoreutils-python-utils"],
+            "rpm": ["lyrebird", "obfs4"]}
 
 # Everyday server packages; a random subset is downloaded alongside.
 DECOYS = {
@@ -120,6 +123,9 @@ closure() {
     --no-replaces --no-enhances "$@" | grep -E '^[a-z0-9]' | sort -u
 }
 NEED=$(avail $NEEDED $OPTIONAL)
+for p in $REQUIRED; do
+  echo "$NEED" | grep -qx "$p" || { echo "required package not available: $p" >&2; exit 1; }
+done
 DEC=$(avail $DECOYS)
 closure $NEED > /work/need.txt
 # Debian keeps virtual names in the closure; keep only real, downloadable ones.
@@ -136,6 +142,13 @@ for p in $REAL; do
   cp "$f" /out/pkgs/
 done
 cd /out/pkgs && apt-ftparchive packages . > Packages
+# Proof: everything needed installs from the bundle ALONE (no other source).
+mkdir -p /tmp/proof/lists/partial /tmp/proof/parts
+echo "deb [trusted=yes] file:/out/pkgs ./" > /tmp/proof/parts/b.list
+PROOF="-o Dir::Etc::SourceList=/dev/null -o Dir::Etc::SourceParts=/tmp/proof/parts -o Dir::State::Lists=/tmp/proof/lists -o APT::Sandbox::User=root"
+apt-get -q $PROOF update >/dev/null
+apt-get -q -s $PROOF install --no-install-recommends $NEED >/tmp/proof/out 2>&1 \
+  || { cat /tmp/proof/out >&2; echo "the bundle cannot install its packages on its own" >&2; exit 1; }
 echo "$NEED" > /out/meta/top.txt
 echo "$ARCH" > /out/meta/arch
 """
@@ -156,6 +169,9 @@ $DNF install createrepo_c >/dev/null
 avail() { for p in "$@"; do $DNF -C repoquery --qf '%{name}\n' --latest-limit 1 "$p" 2>/dev/null | grep -qx "$p" && echo "$p"; done; true; }
 $DNF makecache >/dev/null
 NEED=$(avail $NEEDED $OPTIONAL)
+for p in $REQUIRED; do
+  echo "$NEED" | grep -qx "$p" || { echo "required package not available: $p" >&2; exit 1; }
+done
 DEC=$(avail $DECOYS)
 $DNF download --resolve --alldeps --url $NEED 2>/dev/null | grep -E '\.rpm$' \
   | sed 's|.*/||' | sort -u > /work/need.txt
@@ -169,6 +185,12 @@ while read -r f; do
   cp "/work/all/$f" /out/pkgs/
 done < /work/need.txt
 createrepo_c -q /out/pkgs
+# Proof: everything needed installs from the bundle ALONE (test transaction).
+mkdir -p /tmp/proof
+printf '[b]\nname=b\nbaseurl=file:///out/pkgs\ngpgcheck=0\n' > /tmp/proof/b.repo
+dnf -y -q --setopt=reposdir=/tmp/proof --setopt=install_weak_deps=False --noplugins \
+  --setopt=tsflags=test install $NEED >/tmp/proof/out 2>&1 \
+  || { cat /tmp/proof/out >&2; echo "the bundle cannot install its packages on its own" >&2; exit 1; }
 mkdir -p /out/meta/keys && cp /etc/pki/rpm-gpg/RPM-GPG-KEY-* /out/meta/keys/ 2>/dev/null || true
 echo "$NEED" > /out/meta/top.txt
 uname -m > /out/meta/arch
@@ -269,7 +291,7 @@ def sha256(path: str) -> str:
 
 
 def build(target: str, arch: str, proxy: str, decoys: bool, tor_repo: bool, out: str = OUT,
-          sign_key: str = "") -> int:
+          sign_key: str = "", image_digest: str = "") -> int:
     try:
         distro, version = target.split(":", 1)
     except ValueError:
@@ -279,6 +301,10 @@ def build(target: str, arch: str, proxy: str, decoys: bool, tor_repo: bool, out:
             % (distro, ", ".join(sorted(IMAGES))))
     family = FAMILY[distro]
     image = IMAGES[distro].format(v=version)
+    if image_digest:
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_digest):
+            die("--image-digest must look like sha256:<64 hex>")
+        image = image.split(":")[0] + "@" + image_digest
     eng = engine()
     if not sign_key:
         die("no SSH key to sign the bundle with (~/.ssh/id_ed25519 etc.); pass --sign-key. "
@@ -301,6 +327,10 @@ def build(target: str, arch: str, proxy: str, decoys: bool, tor_repo: bool, out:
            "-e", "PROXY=" + proxy, "-e", "TORREPO=" + ("1" if tor_repo else "0"),
            "-e", "FPR=" + TOR_KEY_FPR,
            "-e", "NEEDED=" + " ".join(NEEDED[family]),
+           # Everything except the Tor Project keyring (absent when the
+           # distribution's own tor is used) must be available.
+           "-e", "REQUIRED=" + " ".join(p for p in NEEDED[family]
+                                        if p != "deb.torproject.org-keyring"),
            "-e", "OPTIONAL=" + " ".join(OPTIONAL[family]),
            "-e", "DECOYS=" + " ".join(chosen)]
     if proxy:
@@ -325,7 +355,8 @@ def build(target: str, arch: str, proxy: str, decoys: bool, tor_repo: bool, out:
             files[os.path.relpath(path, work)] = sha256(path)
     os_id = {"centos": "centos", "rocky": "rocky", "almalinux": "almalinux"}.get(distro, distro)
     manifest = {"format": 1, "id": os_id, "version": version, "family": family,
-                "image": "%s@%s" % (image, digest),
+                "created": int(time.time()),
+                "image": image if "@" in image else "%s@%s" % (image, digest),
                 "arch": open(os.path.join(work, "meta", "arch")).read().strip(),
                 "packages": top, "bridges": pool_lines, "files": files}
     with open(os.path.join(work, "manifest.json"), "w") as fh:
@@ -359,6 +390,9 @@ def main(argv=None) -> int:
     ap.add_argument("--no-tor-repo", action="store_true",
                     help="Debian/Ubuntu: use the distribution's tor, not deb.torproject.org")
     ap.add_argument("--out", default=OUT, help="output directory (default: ./bundle)")
+    ap.add_argument("--image-digest", default="",
+                    help="pin the container image to this digest (sha256:...) instead of "
+                         "the tag's current image")
     ap.add_argument("--sign-key", default=default_sign_key(),
                     help="SSH key to sign with; its public key must be in the server's "
                          "authorized_keys (default: ~/.ssh/id_ed25519, id_ecdsa or id_rsa)")
@@ -367,7 +401,7 @@ def main(argv=None) -> int:
     if args.proxy and not args.proxy.startswith("socks5h://"):
         die("--proxy must be socks5h://HOST:PORT (DNS through the proxy)")
     return build(args.target, args.arch, proxy, not args.no_decoys, not args.no_tor_repo,
-                 os.path.abspath(args.out), args.sign_key)
+                 os.path.abspath(args.out), args.sign_key, args.image_digest)
 
 
 if __name__ == "__main__":

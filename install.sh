@@ -47,7 +47,10 @@ verify_bundle() {
   allowed=$(mktemp)
   for f in /root/.ssh/authorized_keys ${SUDO_USER:+$(getent passwd "$SUDO_USER" | cut -d: -f6)/.ssh/authorized_keys}; do
     [ -r "$f" ] || continue
-    grep -oE '(ssh-(ed25519|rsa)|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com) [A-Za-z0-9+/]+=*' "$f" \
+    # Same rules as the Python verifier: no comments, CA lines, or keys
+    # restricted to a forced command or source address.
+    grep -vE '^[[:space:]]*#' "$f" | grep -vE '(cert-authority|command=|from=)' \
+      | grep -oE '(ssh-(ed25519|rsa)|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com) [A-Za-z0-9+/]{60,}=*' \
       | sed 's/^/admin namespaces="package-bundle" /' >> "$allowed"
   done
   [ -s "$allowed" ] || { rm -f "$allowed"; die "no administrator SSH key to verify the bundle against"; }
@@ -56,6 +59,20 @@ verify_bundle() {
   rm -f "$allowed"
   (cd "$b" && sha256sum -c --quiet --strict SHA256SUMS) \
     || die "the offline bundle failed its checksum verification; rebuild it"
+  # Nothing unlisted, no symlinks.
+  [ -z "$(find "$b" -type l | head -1)" ] || die "the offline bundle contains a symlink"
+  listed=$(mktemp)
+  { sed 's/^[0-9a-f]\{64\}  //' "$b/SHA256SUMS"; printf '%s\n' manifest.json manifest.json.sig SHA256SUMS SHA256SUMS.sig; } | sort -u > "$listed"
+  extra=$(cd "$b" && find . -type f | sed 's|^\./||' | sort | comm -23 - "$listed" | head -1)
+  rm -f "$listed"
+  [ -z "$extra" ] || die "the offline bundle contains an unlisted file: $extra"
+  barch=$(sed -n 's/^ *"arch": "\(.*\)",*$/\1/p' "$b/manifest.json" | head -1)
+  case "$(uname -m)" in x86_64|amd64) march=amd64 ;; aarch64|arm64) march=arm64 ;; *) march=unknown ;; esac
+  case "$barch" in x86_64|amd64) barch=amd64 ;; aarch64|arm64) barch=arm64 ;; esac
+  [ "$barch" = "$march" ] || die "the offline bundle is for $barch, this machine is $(uname -m)"
+  created=$(sed -n 's/^ *"created": \([0-9]*\),*$/\1/p' "$b/manifest.json" | head -1)
+  [ -n "$created" ] && [ $(( $(date +%s) - created )) -lt $((180 * 86400)) ] \
+    || die "the offline bundle is older than 180 days (stale packages); rebuild it"
   # shellcheck disable=SC1091
   . /etc/os-release
   bid=$(sed -n 's/^ *"id": "\(.*\)",*$/\1/p' "$b/manifest.json" | head -1)
@@ -95,6 +112,11 @@ install_python() {
     fi
     return
   fi
+  case " $* " in *" --allow-direct "*) ;; *)
+    die "Python 3 is missing and there is no offline bundle: installing it would download
+  packages directly from this server (visible to its provider). Build a bundle on your
+  computer (python3 wizard.py bundle), or accept direct downloads with --allow-direct" ;;
+  esac
   if command -v apt-get >/dev/null 2>&1; then
     DEBIAN_FRONTEND=noninteractive apt-get update -q
     DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends python3
@@ -113,6 +135,6 @@ install_python() {
   fi
 }
 
-PY=$(find_python) || { install_python; PY=$(find_python) || die "Python >= 3.9 is required"; }
+PY=$(find_python) || { install_python "$@"; PY=$(find_python) || die "Python >= 3.9 is required"; }
 
 exec "$PY" -I -B "$REPO/admin/onionlab" install --repo "$REPO" "$@"

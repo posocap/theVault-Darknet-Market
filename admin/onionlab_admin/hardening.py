@@ -18,12 +18,20 @@ Each piece is a drop-in file of ours, removed by uninstall:
 from __future__ import annotations
 
 import os
+import shutil
 
-from .common import Fatal, info, ok, run, warn, write_file
+from .common import Fatal, in_container, info, ok, run, warn, write_file
 
-SYSCTL_PATH = "/etc/sysctl.d/90-onionlab.conf"
-COREDUMP_PATH = "/etc/systemd/coredump.conf.d/50-onionlab.conf"
-JOURNALD_PATH = "/etc/systemd/journald.conf.d/50-onionlab.conf"
+# "zz-" sorts after every numbered drop-in, so no later file overrides these.
+SYSCTL_PATH = "/etc/sysctl.d/zz-onionlab.conf"
+COREDUMP_PATH = "/etc/systemd/coredump.conf.d/zz-onionlab.conf"
+JOURNALD_PATH = "/etc/systemd/journald.conf.d/zz-onionlab.conf"
+OLD_PATHS = ("/etc/sysctl.d/90-onionlab.conf", "/etc/systemd/coredump.conf.d/50-onionlab.conf",
+             "/etc/systemd/journald.conf.d/50-onionlab.conf")
+# Keys where a higher existing value is stricter than ours: keep it.
+# rp_filter: 1 (strict) is stricter than our 2 (loose; safe on any VPS).
+KEEP_IF_HIGHER = {"kernel.yama.ptrace_scope", "kernel.kptr_restrict",
+                  "net.ipv4.conf.all.rp_filter", "net.ipv4.conf.default.rp_filter"}
 
 SYSCTL = {
     "kernel.kptr_restrict": "2",
@@ -62,9 +70,10 @@ def _sysctl_path(key: str) -> str:
 
 
 def sysctl_mismatches() -> list:
-    """Keys that exist here but do not hold our value (for status)."""
+    """Keys that exist here but are weaker than ours (for status)."""
     bad = []
-    for key, want in SYSCTL.items():
+    current = {key: _read(key) for key in SYSCTL}
+    for key, want in chosen_values(current).items():
         try:
             with open(_sysctl_path(key)) as fh:
                 have = fh.read().split()
@@ -75,19 +84,47 @@ def sysctl_mismatches() -> list:
     return bad
 
 
+def _read(key: str):
+    try:
+        with open(_sysctl_path(key)) as fh:
+            return fh.read().strip()
+    except OSError:
+        return None
+
+
+def chosen_values(current: dict) -> dict:
+    """Our values, except where the system already has a stricter one."""
+    chosen = {}
+    for key, value in SYSCTL.items():
+        have = current.get(key)
+        if key.endswith("rp_filter") and have == "1":
+            chosen[key] = have                     # strict beats our loose
+        elif key in KEEP_IF_HIGHER and not key.endswith("rp_filter") and have is not None \
+                and have.isdigit() and int(have) > int(value):
+            chosen[key] = have
+        else:
+            chosen[key] = value
+    return chosen
+
+
 def apply_kernel(services, state: dict) -> None:
+    current = {key: _read(key) for key in SYSCTL}
+    # Remember what was there before the first install, for uninstall.
+    prior = state.setdefault("sysctl_prior", {k: v for k, v in current.items() if v is not None})
+    chosen = chosen_values(current)
     text = ["# onionlab kernel hardening (removed by 'onionlab uninstall')"]
-    text += ["%s = %s" % kv for kv in SYSCTL.items()]
+    text += ["%s = %s" % kv for kv in chosen.items()]
     write_file(SYSCTL_PATH, "\n".join(text) + "\n", 0o644)
     # Apply now without depending on the sysctl binary (minimal images may
     # lack procps); the drop-in applies them at every boot. Keys this kernel
     # lacks are skipped; some are read-only in containers.
-    for key, value in SYSCTL.items():
-        try:
-            with open(_sysctl_path(key), "w") as fh:
-                fh.write(value)
-        except OSError:
-            pass
+    for key, value in chosen.items():
+        if key in prior:
+            try:
+                with open(_sysctl_path(key), "w") as fh:
+                    fh.write(value)
+            except OSError:
+                pass
     bad = sysctl_mismatches()
     if bad:
         warn("kernel settings this system does not allow here (container or restricted "
@@ -99,21 +136,62 @@ def apply_kernel(services, state: dict) -> None:
     ok("kernel hardening applied; crash dumps disabled")
 
 
-def apply_logs(services, state: dict) -> None:
+PERSISTENT_JOURNAL = "/var/log/journal"
+
+
+def _dir_size(path: str) -> int:
+    total = 0
+    for root, _dirs, names in os.walk(path):
+        for name in names:
+            try:
+                total += os.lstat(os.path.join(root, name)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def apply_logs(services, state: dict, purge_old: bool = False) -> None:
     if services.kind != "systemd":
         info("volatile_logs: not a systemd system; configure syslog retention yourself")
         return
     write_file(JOURNALD_PATH, "# onionlab: logs in memory only, short retention\n"
                "[Journal]\nStorage=volatile\nRuntimeMaxUse=64M\nMaxRetentionSec=2day\n"
                "ForwardToSyslog=no\n", 0o644)
-    run(["systemctl", "restart", "systemd-journald"], check=False)
+    if run(["systemctl", "restart", "systemd-journald"], check=False).returncode != 0:
+        if not in_container():
+            raise Fatal("systemd-journald did not restart; memory-only logging is not in effect")
+        # Rootless containers often cannot restart journald; counted as a
+        # weaker platform (refused without --allow-weaker).
+        state["volatile_logs"] = "unverified"
+        warn("journald could not be restarted in this container: memory-only logging unverified")
+        return
     state["volatile_logs"] = True
+    # Logs written to disk before onionlab stay unless explicitly purged.
+    old = _dir_size(PERSISTENT_JOURNAL) if os.path.isdir(PERSISTENT_JOURNAL) else 0
+    if old and purge_old:
+        for entry in os.listdir(PERSISTENT_JOURNAL):
+            path = os.path.join(PERSISTENT_JOURNAL, entry)
+            if os.path.isdir(path) and not os.path.islink(path):
+                shutil.rmtree(path)
+        ok("deleted %d MB of older on-disk system logs" % (old // 1000000))
+    elif old:
+        warn("%d MB of system logs written before onionlab remain on disk in %s; add "
+             "--purge-old-logs to delete them" % (max(1, old // 1000000), PERSISTENT_JOURNAL))
     ok("system logs kept in memory only (2 days, 64 MB)")
 
 
 def remove(services, state: dict) -> None:
+    # Put back the values the system had before onionlab (live), so nothing
+    # waits for a reboot.
+    for key, value in (state.get("sysctl_prior") or {}).items():
+        try:
+            with open(_sysctl_path(key), "w") as fh:
+                fh.write(value)
+        except OSError:
+            pass
+    state.pop("sysctl_prior", None)
     removed = False
-    for path in (SYSCTL_PATH, COREDUMP_PATH, JOURNALD_PATH):
+    for path in (SYSCTL_PATH, COREDUMP_PATH, JOURNALD_PATH) + OLD_PATHS:
         if os.path.exists(path):
             os.unlink(path)
             removed = True
@@ -126,7 +204,10 @@ def remove(services, state: dict) -> None:
         info("kernel/log hardening files removed (kernel values return to defaults at reboot)")
 
 
-def apply(settings, services, state: dict) -> None:
+def apply(settings, services, state: dict, purge_old: bool = False) -> None:
+    for path in OLD_PATHS:           # names used by earlier versions
+        if os.path.exists(path):
+            os.unlink(path)
     if settings.host("kernel_hardening"):
         apply_kernel(services, state)
     else:
@@ -135,7 +216,7 @@ def apply(settings, services, state: dict) -> None:
                 os.unlink(path)
         state.pop("kernel_hardening", None)
     if settings.host("volatile_logs"):
-        apply_logs(services, state)
+        apply_logs(services, state, purge_old)
     elif os.path.exists(JOURNALD_PATH):
         os.unlink(JOURNALD_PATH)
         run(["systemctl", "restart", "systemd-journald"], check=False)

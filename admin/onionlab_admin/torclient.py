@@ -25,6 +25,7 @@ from __future__ import annotations
 import contextlib
 import os
 import pwd
+import socket
 import subprocess
 import time
 
@@ -36,19 +37,21 @@ from .torctl import ControlError, TorControl
 DATA_DIR = UPDATE_DIR + "/data"
 TORRC = UPDATE_DIR + "/torrc"
 CONTROL = UPDATE_DIR + "/control"
+COOKIE = UPDATE_DIR + "/control.cookie"
 UNIT = "onionlab-update-tor"
 GUARD_TABLE = "onionlab_update_guard"
 BOOTSTRAP_TIMEOUT = 600
 
 
-def torrc_text(bridge_lines: list) -> str:
-    lines = ["# Update-only tor client (written by onionlab; do not edit)",
+def torrc_text(bridge_lines: list, socks: int = 0, http: int = 0) -> str:
+    lines = ["# Update-only tor client (do not edit)",
              "DataDirectory " + DATA_DIR,
-             "SocksPort 127.0.0.1:auto",
-             "HTTPTunnelPort 127.0.0.1:auto",
+             "SocksPort 127.0.0.1:%s" % (socks or "auto"),
+             "HTTPTunnelPort 127.0.0.1:%s" % (http or "auto"),
              "ControlPort 0",
              "ControlSocket " + CONTROL,
              "CookieAuthentication 1",
+             "CookieAuthFile " + COOKIE,
              "ClientOnly 1",
              "AvoidDiskWrites 1",
              "SafeLogging 1",
@@ -102,30 +105,47 @@ def _port(value: str) -> int:
         raise Fatal("update tor client did not report its proxy port (%r)" % value)
 
 
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
 @contextlib.contextmanager
 def tor_proxy(tor_bin: str, bridge_lines: list, systemd: bool = True):
-    """Yield (socks_url, http_url) once the client has bootstrapped."""
+    """Yield (socks_url, http_url) once the client has bootstrapped.
+
+    Order matters: the ports are chosen and firewalled (root/_apt only)
+    BEFORE tor starts, tor must then report exactly those ports, and on the
+    way out tor is stopped BEFORE the restriction is lifted. The proxy is
+    never reachable by other users at any moment of its life."""
     ensure_dir(UPDATE_DIR, 0o700, UPDATE_USER)
     ensure_dir(DATA_DIR, 0o700, UPDATE_USER)
-    write_file(TORRC, torrc_text(bridge_lines), 0o600, UPDATE_USER, UPDATE_USER)
-    if os.path.lexists(CONTROL):
-        os.unlink(CONTROL)
+    socks, http = _free_port(), _free_port()
+    while http == socks:
+        http = _free_port()
+    write_file(TORRC, torrc_text(bridge_lines, socks, http), 0o600, UPDATE_USER, UPDATE_USER)
+    for stale in (CONTROL, COOKIE):
+        if os.path.lexists(stale):
+            os.unlink(stale)
+    guard_ports([socks, http])
     proc = None
-    if systemd and which("systemd-run"):
-        run(["systemctl", "stop", UNIT + ".service"], check=False)
-        run(["systemctl", "reset-failed", UNIT + ".service"], check=False)
-        run(["systemd-run", "--quiet", "--collect", "--unit", UNIT,
-             "-p", "User=" + UPDATE_USER, "-p", "Group=" + UPDATE_USER,
-             "-p", "NoNewPrivileges=yes", "-p", "PrivateTmp=yes", "-p", "ProtectHome=yes",
-             "-p", "ProtectSystem=strict", "-p", "ReadWritePaths=" + UPDATE_DIR,
-             "-p", "LimitCORE=0",
-             tor_bin, "--defaults-torrc", "/dev/null", "-f", TORRC])
-    else:
-        proc = subprocess.Popen([tor_bin, "--defaults-torrc", "/dev/null", "-f", TORRC],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                user=UPDATE_USER, group=UPDATE_USER, extra_groups=[],
-                                cwd="/", env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin"})
+    use_unit = systemd and which("systemd-run")
     try:
+        if use_unit:
+            run(["systemctl", "stop", UNIT + ".service"], check=False)
+            run(["systemctl", "reset-failed", UNIT + ".service"], check=False)
+            run(["systemd-run", "--quiet", "--collect", "--unit", UNIT,
+                 "-p", "User=" + UPDATE_USER, "-p", "Group=" + UPDATE_USER,
+                 "-p", "NoNewPrivileges=yes", "-p", "PrivateTmp=yes", "-p", "ProtectHome=yes",
+                 "-p", "ProtectSystem=strict", "-p", "ReadWritePaths=" + UPDATE_DIR,
+                 "-p", "LimitCORE=0",
+                 tor_bin, "--defaults-torrc", "/dev/null", "-f", TORRC])
+        else:
+            proc = subprocess.Popen([tor_bin, "--defaults-torrc", "/dev/null", "-f", TORRC],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    user=UPDATE_USER, group=UPDATE_USER, extra_groups=[],
+                                    cwd="/", env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin"})
         deadline = time.monotonic() + BOOTSTRAP_TIMEOUT
         ctl = None
         while ctl is None:
@@ -134,7 +154,7 @@ def tor_proxy(tor_bin: str, bridge_lines: list, systemd: bool = True):
             if proc is not None and proc.poll() is not None:
                 raise Fatal("update tor client exited (exit %s)" % proc.returncode)
             try:
-                ctl = TorControl(CONTROL).__enter__()
+                ctl = TorControl(CONTROL, cookie_path=COOKIE, cookie_owner=UPDATE_USER).__enter__()
             except (ControlError, OSError):
                 time.sleep(1)
         try:
@@ -148,16 +168,16 @@ def tor_proxy(tor_bin: str, bridge_lines: list, systemd: bool = True):
                     raise Fatal("update tor client did not bootstrap within %d s (%s)"
                                 % (BOOTSTRAP_TIMEOUT, last))
                 time.sleep(2)
-            socks = _port(ctl.getinfo("net/listeners/socks").get("net/listeners/socks", ""))
-            http = _port(ctl.getinfo("net/listeners/httptunnel")
-                         .get("net/listeners/httptunnel", ""))
+            got_socks = _port(ctl.getinfo("net/listeners/socks").get("net/listeners/socks", ""))
+            got_http = _port(ctl.getinfo("net/listeners/httptunnel")
+                             .get("net/listeners/httptunnel", ""))
         finally:
             ctl.__exit__(None, None, None)
-        guard_ports([socks, http])
+        if (got_socks, got_http) != (socks, http):
+            raise Fatal("update tor client is not listening on the guarded ports")
         info("update tor client ready; package downloads go through Tor")
         yield ("socks5h://127.0.0.1:%d" % socks, "http://127.0.0.1:%d" % http)
     finally:
-        unguard()
         if proc is not None:
             proc.terminate()
             try:
@@ -165,5 +185,6 @@ def tor_proxy(tor_bin: str, bridge_lines: list, systemd: bool = True):
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
-        else:
+        elif use_unit:
             run(["systemctl", "stop", UNIT + ".service"], check=False)
+        unguard()                      # only after tor is gone

@@ -17,6 +17,7 @@ import base64
 import hashlib
 import os
 import shutil
+import stat
 import time
 
 from .common import HS_DIR, STATE_DIR, TOR_USER, Fatal, ensure_dir, write_file
@@ -84,13 +85,25 @@ def onion_address(public: bytes) -> str:
 
 
 # ------------------------------------------------------------ validation
+def _read_small(path: str, limit: int) -> bytes:
+    """A regular file only (no symlink, FIFO or device), at most ``limit``
+    bytes: key files are tiny, so anything else is refused."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise OSError("not a regular file")
+        data = fh.read(limit + 1)
+    if len(data) > limit:
+        raise OSError("larger than %d bytes" % limit)
+    return data
+
+
 def read_identity(src: str) -> dict:
     """Validate an identity directory; return {address, secret, public}."""
-    if not os.path.isdir(src):
+    if os.path.islink(src) or not os.path.isdir(src):
         raise Fatal("%s is not a directory (expected tor's or mkp224o's key directory)" % src)
     try:
-        with open(os.path.join(src, "hs_ed25519_secret_key"), "rb") as fh:
-            secret = fh.read()
+        secret = _read_small(os.path.join(src, "hs_ed25519_secret_key"), 96)
     except OSError as exc:
         raise Fatal("cannot read hs_ed25519_secret_key: %s" % exc)
     if len(secret) != 96 or not secret.startswith(SECRET_HEADER):
@@ -102,26 +115,35 @@ def read_identity(src: str) -> dict:
     public = public_from_expanded_secret(expanded)
     address = onion_address(public)
     pub_path = os.path.join(src, "hs_ed25519_public_key")
-    if os.path.exists(pub_path):
-        with open(pub_path, "rb") as fh:
-            pub_file = fh.read()
+    if os.path.lexists(pub_path):
+        try:
+            pub_file = _read_small(pub_path, 64)
+        except OSError as exc:
+            raise Fatal("cannot read hs_ed25519_public_key: %s" % exc)
         if pub_file != PUBLIC_HEADER + public:
             raise Fatal("hs_ed25519_public_key does not match the secret key")
     host_path = os.path.join(src, "hostname")
-    if os.path.exists(host_path):
-        with open(host_path, encoding="ascii", errors="replace") as fh:
-            if fh.read().strip() != address:
-                raise Fatal("hostname file does not match the secret key (%s)" % address)
+    if os.path.lexists(host_path):
+        try:
+            hostname = _read_small(host_path, 128).decode("ascii", "replace")
+        except OSError as exc:
+            raise Fatal("cannot read hostname: %s" % exc)
+        if hostname.strip() != address:
+            raise Fatal("hostname file does not match the secret key (%s)" % address)
     return {"address": address, "secret": secret, "public": PUBLIC_HEADER + public}
 
 
 # ------------------------------------------------------------ install / backup
 def backup_current() -> str | None:
-    """Copy the live key files to a timestamped root-only backup dir."""
+    """Copy the live key files to a root-only backup dir. Only the most
+    recent backup is kept (each one is a secret key on disk)."""
     if not os.path.exists(os.path.join(HS_DIR, "hs_ed25519_secret_key")):
         return None
     dest = os.path.join(STATE_DIR, "identity-backup-" + time.strftime("%Y%m%d-%H%M%S"))
     ensure_dir(STATE_DIR, 0o700)
+    for old in os.listdir(STATE_DIR):
+        if old.startswith("identity-backup-"):
+            shutil.rmtree(os.path.join(STATE_DIR, old), ignore_errors=True)
     os.makedirs(dest, mode=0o700)
     for name in KEY_FILES + ("hostname",):
         src = os.path.join(HS_DIR, name)

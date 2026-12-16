@@ -8,12 +8,17 @@ create a regular, observable circuit pattern from the service itself).
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import os
+import pwd
+import stat
 import re
 import select
 import socket
 import time
 
-from .common import CONTROL_SOCKET, Fatal
+from .common import CONTROL_SOCKET, COOKIE_PATH, TOR_USER, Fatal
 
 
 class ControlError(Exception):
@@ -25,8 +30,14 @@ class ControlTimeout(ControlError):
 
 
 class TorControl:
-    def __init__(self, path: str = CONTROL_SOCKET, timeout: float = 10.0):
+    def __init__(self, path: str = CONTROL_SOCKET, timeout: float = 10.0,
+                 cookie_path: str = COOKIE_PATH, cookie_owner: str = TOR_USER):
+        """``cookie_path``/``cookie_owner`` are pinned per tor instance: the
+        controller never opens a path the peer names (it runs as root and
+        the peer may be a less privileged, compromised tor)."""
         self.path = path
+        self.cookie_path = cookie_path
+        self.cookie_owner = cookie_owner
         self.timeout = timeout
         self.sock: socket.socket | None = None
         self._buf = bytearray()
@@ -114,17 +125,49 @@ class TorControl:
         self._send(line)
         return self._reply()
 
-    def _authenticate(self) -> None:
-        info = " ".join(t for _s, _k, t in self.command("PROTOCOLINFO 1"))
-        match = re.search(r'COOKIEFILE="((?:[^"\\]|\\.)*)"', info)
-        if not match:
-            raise ControlError("tor does not offer cookie authentication")
+    def _read_cookie(self) -> bytes:
         try:
-            with open(match.group(1).replace('\\"', '"').replace("\\\\", "\\"), "rb") as fh:
-                cookie = fh.read()
+            fd = os.open(self.cookie_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except OSError as exc:
-            raise ControlError("cannot read tor control cookie: %s" % exc)
-        self.command("AUTHENTICATE " + cookie.hex())
+            raise ControlError("cannot open tor control cookie: %s" % exc)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size != 32 \
+                    or st.st_uid != pwd.getpwnam(self.cookie_owner).pw_uid:
+                raise ControlError("tor control cookie %s is not a 32-byte file owned by %s"
+                                   % (self.cookie_path, self.cookie_owner))
+            cookie = os.read(fd, 33)
+        except KeyError:
+            raise ControlError("no user %s" % self.cookie_owner)
+        finally:
+            os.close(fd)
+        if len(cookie) != 32:
+            raise ControlError("tor control cookie has the wrong size")
+        return cookie
+
+    def _authenticate(self) -> None:
+        """SAFECOOKIE: prove knowledge of the cookie without sending it, and
+        make tor prove it too (control-spec AUTHCHALLENGE)."""
+        info = " ".join(t for _s, _k, t in self.command("PROTOCOLINFO 1"))
+        methods = re.search(r"METHODS=(\S+)", info)
+        if not methods or "SAFECOOKIE" not in methods.group(1).split(","):
+            raise ControlError("tor does not offer SAFECOOKIE authentication")
+        cookie = self._read_cookie()
+        client_nonce = os.urandom(32)
+        reply = " ".join(t for _s, _k, t in
+                         self.command("AUTHCHALLENGE SAFECOOKIE " + client_nonce.hex()))
+        match = re.search(r"SERVERHASH=([0-9A-Fa-f]{64}) SERVERNONCE=([0-9A-Fa-f]{64})", reply)
+        if not match:
+            raise ControlError("unexpected AUTHCHALLENGE reply")
+        server_hash, server_nonce = bytes.fromhex(match.group(1)), bytes.fromhex(match.group(2))
+        message = cookie + client_nonce + server_nonce
+        expected = hmac.new(b"Tor safe cookie authentication server-to-controller hash",
+                            message, hashlib.sha256).digest()
+        if not hmac.compare_digest(expected, server_hash):
+            raise ControlError("tor failed to prove it knows the control cookie")
+        client_hash = hmac.new(b"Tor safe cookie authentication controller-to-server hash",
+                               message, hashlib.sha256).digest()
+        self.command("AUTHENTICATE " + client_hash.hex())
 
     # ------------------------------------------------------------ queries
     def getinfo(self, *keys: str) -> dict:
@@ -202,17 +245,15 @@ class TorControl:
 
 
 def wait_published(address: str, deadline: float, progress=None) -> bool:
-    """Wait until ``address`` is uploaded, surviving tor restarts (watchdog,
-    systemd Restart=) in the meantime: reconnect and keep waiting. If the
-    upload event fell into a reconnect gap, a descriptor tor holds at the
-    deadline counts as published."""
+    """Wait until tor reports ``address`` UPLOADED, surviving tor restarts
+    (watchdog, systemd Restart=) in the meantime: reconnect and keep
+    waiting. Only an upload event counts: a descriptor merely held locally
+    is not proof of publication (False then, never a false success)."""
     last = None
     while time.monotonic() < deadline:
         try:
             with TorControl() as ctl:
-                if ctl.wait_for_upload(address, deadline, progress):
-                    return True
-                return ctl.has_descriptor(address)
+                return ctl.wait_for_upload(address, deadline, progress)
         except (ControlError, OSError) as exc:
             last = exc
             time.sleep(2)

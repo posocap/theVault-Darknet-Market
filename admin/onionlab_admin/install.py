@@ -9,10 +9,9 @@ import shutil
 import socket
 import sys
 import time
-import urllib.request
 
 from . import __version__, bridges, hardening, host, identity, offline, tor
-from .common import (APP_SOCKET, WEB_GROUP, UPDATE_DIR, UPDATE_USER, APP_DATA_DIR, APP_USER, CLI_PATH, CONFIG_PATH, ETC_DIR, LIB_DIR, LOG_DIR,
+from .common import (APP_CONFIG_PATH, HS_DIR, APP_SOCKET, WEB_GROUP, UPDATE_DIR, UPDATE_USER, APP_DATA_DIR, APP_USER, CLI_PATH, CONFIG_PATH, ETC_DIR, LIB_DIR, LOG_DIR,
                      PACKAGE_DIR, STATE_DIR, TOR_USER, TORRC_PATH, UNIT_APP, UNIT_FIREWALL,
                      UNIT_TOR, TIMER_UPDATE, TIMER_WATCHDOG, OPENRC_PERIODIC, Distro, Fatal,
                      Output, Services, chown_tree, ensure_dir, in_container, info, load_state, ok, run, save_state, warn,
@@ -117,8 +116,10 @@ def _install_files(repo: str, settings: Settings) -> None:
         "sys.exit(main())\n" % (sys.executable, __version__, LIB_DIR))
     write_file(CLI_PATH, launcher, 0o755)
     ensure_dir(ETC_DIR, 0o755)
-    # 0640 root:app: it holds bridge lines; only the web app needs to read it.
-    write_file(CONFIG_PATH, settings.dump(), 0o640, "root", APP_USER)
+    # The full configuration (bridge lines included) is root-only; the web app
+    # gets a generated copy of just its own sections.
+    write_file(CONFIG_PATH, settings.dump(), 0o600)
+    write_file(APP_CONFIG_PATH, settings.dump_app(), 0o640, "root", WEB_GROUP)
 
 
 def _render(name: str, values: dict) -> str:
@@ -231,21 +232,19 @@ def resolve_bridges(settings: Settings, pk, state: dict, refresh: bool = False) 
             if bridges.pt_binary()[0]:
                 break
     if mode == "auto" and not refresh:
-        bad = set(state.get("bad_bridges", []))
+        bad = set(bridges.bad_keys(state))
         saved = [l for l in state.get("bridges", [])
                  if bridges.parse_line(l) and bridges.key(l) not in bad]
         if saved:
             return saved      # tor's bootstrap is the test; failures get replaced
     pool = bundle.bridges if (bundle is not None and mode == "auto") else None
-    lines = bridges.select(mode, settings.bridge_lines, state.get("bad_bridges", []), pool)
+    lines = bridges.select(mode, settings.bridge_lines, bridges.bad_keys(state), pool)
     state["bridges"] = lines
     return lines
 
 
 def mark_bridges_bad(state: dict, lines: list) -> None:
-    """Remember bridges tor could not bootstrap through (newest 200 kept)."""
-    bad = [k for k in state.get("bad_bridges", []) if k not in {bridges.key(l) for l in lines}]
-    state["bad_bridges"] = (bad + [bridges.key(l) for l in lines])[-200:]
+    bridges.mark_bad(state, lines)
 
 
 # A bridge set gets this long to finish bootstrapping, and may not sit at the
@@ -329,9 +328,45 @@ def app_check(proxy_protocol: bool, timeout: float = 5.0) -> bool:
 
 # ======================================================================= preflight
 
-def preflight(settings: Settings, services: Services, state: dict) -> set:
+SYSTEM_TOR_UNITS = ("tor.service", "tor@default.service")
+
+
+def _system_tor_running(services: Services, state: dict) -> list:
+    """The distribution's own tor, if it is running or set to start at boot.
+    Units onionlab masked itself are not counted (Debian's tor generator
+    still shows a masked tor@default as "enabled-runtime"; it cannot start)."""
+    if services.kind == "systemd":
+        ours = set(state.get("masked_units", []))
+        return [u for u in SYSTEM_TOR_UNITS
+                if u not in ours and services.exists(u) and (
+                    services.is_active(u) or
+                    run(["systemctl", "is-enabled", u], check=False).stdout.strip() == "enabled")]
+    return ["tor"] if os.path.exists("/etc/init.d/tor") and (
+        services.is_active("tor") or services.is_enabled("tor")) else []
+
+
+def _stop_system_tor(services: Services, state: dict) -> None:
+    for unit in _system_tor_running(services, state):
+        state.setdefault("stopped_system_tor", []).append(
+            {"unit": unit, "enabled": services.is_enabled(unit),
+             "active": services.is_active(unit)})
+        services.disable(unit, now=True)
+        if services.kind == "systemd":
+            run(["systemctl", "mask", unit])
+        info("stopped the distribution's own tor (%s); uninstall restores it" % unit)
+
+
+def preflight(settings: Settings, services: Services, state: dict, args=None) -> set:
     if services.kind not in ("systemd", "openrc"):
         raise Fatal("unsupported init system (need systemd or OpenRC)")
+    if settings.bridges_mode == "none" and not (args and args.allow_direct):
+        raise Fatal("[tor] bridges = none connects this server to the Tor network directly "
+                    "(visible to its provider); use bridges, or accept that with --allow-direct")
+    running = _system_tor_running(services, state)
+    if running and not (args and args.stop_system_tor):
+        raise Fatal("the distribution's own tor is running or enabled (%s): it connects to the "
+                    "Tor network directly, outside onionlab's control. Re-run with "
+                    "--stop-system-tor to stop it (uninstall restores it)" % ", ".join(running))
     if os.path.exists("/etc/tor/onionlab.torrc") or os.path.exists("/etc/tor/torrc.d/onionlab.conf"):
         raise Fatal("an onionlab 0.1 installation is present (it modified the system tor).\n"
                     "  Remove it first, then re-run this installer:\n"
@@ -359,8 +394,11 @@ def preflight(settings: Settings, services: Services, state: dict) -> set:
     ssh = host.ssh_ports() if settings.host("firewall") else set()
     if settings.host("firewall"):
         allowed = {p for p, proto in settings.allow_ports if proto == "tcp"}
+        allowed_udp = {p for p, proto in settings.allow_ports if proto == "udp"}
         exposed = [s for s in host.public_listeners()
-                   if s["port"] not in ssh and s["port"] not in allowed]
+                   if s["port"] not in ssh and s["port"] not in allowed] + \
+            [dict(s, port=s["port"], comm="%s, UDP" % s["comm"])
+             for s in host.public_udp_listeners(allowed_udp)]
         if exposed:
             listing = "\n    - ".join("port %d (%s)" % (s["port"], s["comm"]) for s in exposed)
             raise Fatal("these services listen on public addresses:\n    - " + listing +
@@ -412,11 +450,17 @@ def install(args) -> int:
     os.umask(0o022)
     services = Services()
     distro = Distro()
+    if distro.family is None:
+        # Refuse before changing anything.
+        raise Fatal("unsupported distribution: %s (supported: Debian/Ubuntu, Fedora, "
+                    "RHEL/Rocky/Alma/CentOS, Arch, openSUSE, Alpine)" % distro.pretty)
     repo = os.path.abspath(args.repo)
     config_path = args.config or os.path.join(repo, "config", "onionlab.ini")
     settings = Settings.load(config_path if os.path.exists(config_path) or args.config else None)
     _apply_cli_overrides(settings, args)
     settings.validate()
+    if os.path.isfile(config_path):
+        settings.persist(config_path)
 
     ensure_dir(LOG_DIR, 0o700)
     ensure_dir(STATE_DIR, 0o700)
@@ -428,11 +472,24 @@ def install(args) -> int:
     info("onionlab %s on %s (%s, %s)" % (__version__, distro.pretty, distro.family or "?",
                                          services.kind))
     new_identity = identity.read_identity(os.path.abspath(args.identity)) if args.identity else None
-    ssh = preflight(settings, services, state)
+    ssh = preflight(settings, services, state, args)
+    if args.stop_system_tor:
+        _stop_system_tor(services, state)
+        save_state(state)
     confirm(summary_lines(settings, services), args.yes)
 
     # ---- packages
     bundle = offline.stage(repo, distro)
+    if bundle is not None:
+        # Freshness: never go back to an older bundle (replay of stale,
+        # possibly vulnerable packages), and refuse long-stale ones.
+        if bundle.created < state.get("bundle_created", 0) and not args.allow_old_bundle:
+            raise Fatal("this bundle is older than one already installed here (rollback); "
+                        "build a fresh one, or pass --allow-old-bundle")
+        if bundle.age_days > 180 and not args.allow_old_bundle:
+            raise Fatal("this bundle is %d days old (stale packages); build a fresh one, or "
+                        "pass --allow-old-bundle" % bundle.age_days)
+        state["bundle_created"] = max(bundle.created, state.get("bundle_created", 0))
     if bundle is None:
         hint = ("build an offline bundle on your own computer: python3 wizard.py bundle "
                 "--target %s:%s" % (distro.id, distro.fields.get("VERSION_ID", "?")))
@@ -452,10 +509,12 @@ def install(args) -> int:
         # before onionlab could switch it off. Masking first means it never
         # starts at all. Uninstall unmasks.
         for unit in ("tor.service", "tor@default.service"):
-            if run(["systemctl", "mask", unit], check=False).returncode == 0:
-                masked = state.setdefault("masked_units", [])
-                if unit not in masked:
-                    masked.append(unit)
+            if run(["systemctl", "mask", unit], check=False).returncode != 0:
+                raise Fatal("could not mask %s before installing tor (it would connect to the "
+                            "Tor network directly)" % unit)
+            masked = state.setdefault("masked_units", [])
+            if unit not in masked:
+                masked.append(unit)
         save_state(state)
     if distro.family == "deb" and settings.host("tor_repo"):
         if pk.setup_tor_repo() and tor_preinstalled:
@@ -469,6 +528,9 @@ def install(args) -> int:
     save_state(state)
     if not tor_preinstalled:
         _disable_distro_tor(services, state)
+    if services.kind == "systemd" and settings.host("auto_updates") and \
+            settings.host("updates_via_tor"):
+        _disable_direct_updaters(services, state)     # before tor ever starts
 
     tor_bin = tor.tor_binary()
     version = tor.tor_version(tor_bin)
@@ -478,32 +540,43 @@ def install(args) -> int:
                                                      tor.version_string(tor.MIN_TOR)))
     ok("tor %s" % tor.version_string(version))
 
-    if settings.host("time_sync"):
-        host.ensure_time_sync(services, pk, state)
-
-    # ---- users and files
+    # ---- users, then the firewall (it names their uids) before anything
+    #      else touches the network
     for name in (TOR_USER, APP_USER, UPDATE_USER):
         if _create_system_user(name):
             state.setdefault("users_created", []).append(name)
     _ensure_web_group(state)
     save_state(state)
+    if settings.host("firewall"):
+        host.apply_firewall(services, ssh, settings.allow_ports, state)
+    else:
+        _disable_firewall(services, state)
+    save_state(state)
+    if settings.host("time_sync"):
+        host.ensure_time_sync(services, pk, state)
+
+    # ---- files
     ensure_dir(UPDATE_DIR, 0o700, UPDATE_USER)
     _install_files(repo, settings)
     ensure_dir(APP_DATA_DIR, 0o700, APP_USER)
     chown_tree(APP_DATA_DIR, APP_USER)   # data kept by a previous uninstall is root-owned
     check = run([sys.executable, "-I", "-B", os.path.join(LIB_DIR, "onionlab-app"),
-                 "--config", CONFIG_PATH, "--site-dir", os.path.join(LIB_DIR, "site"),
-                 "--state-dir", APP_DATA_DIR, "--check"], check=False, as_user=APP_USER)
+                 "--config", APP_CONFIG_PATH, "--site-dir", os.path.join(LIB_DIR, "site"),
+                 "--state-dir", APP_DATA_DIR, "--check"], check=False, as_user=APP_USER,
+                as_group=WEB_GROUP)
     if check.returncode != 0:
         raise Fatal("the web app failed its configuration check:\n    "
                     + "\n    ".join((check.stderr or check.stdout).strip().splitlines()[-8:]))
     ok("program files installed to %s; app configuration valid" % LIB_DIR)
 
-    # ---- key-only SSH before anything is published (fatal if not enforceable)
+    # ---- key-only SSH and kernel/log hardening before anything is published
     host.harden_sshd(services, state)
+    hardening.apply(settings, services, state, args.purge_old_logs)
     save_state(state)
 
     # ---- tor instance
+    # Did this server already host the service (its key on disk) before now?
+    had_identity = os.path.exists(os.path.join(HS_DIR, "hs_ed25519_secret_key"))
     host.selinux_setup(pk, state)
     tor.prepare_dirs()
     identity_changed = False
@@ -517,26 +590,28 @@ def install(args) -> int:
     generated = _apply_client_auth_args(args)
     bridge_lines = resolve_bridges(settings, pk, state)
     torrc_changed = write_torrc(settings, services, state, tor_bin, bridge_lines)
+    mode = tor.access_mode()
     if tor.list_clients():
         tor.set_access_mode("private")
-    elif tor.access_mode() == "private":
+    elif mode == "private":
         raise Fatal("this onion service is private but its client authorization files are "
                     "gone; restore them, or add a client with --client-auth, before reinstalling")
-    else:
+    elif mode == "public" or args.public or not had_identity:
         tor.set_access_mode("public")
+    else:
+        # An existing service whose intended access is unknown (no record,
+        # no client files): never assume public.
+        raise Fatal("this onion service existed before but its access mode is unknown and it "
+                    "has no client authorization files. If it is meant to be PUBLIC, re-run "
+                    "with --public; if private, restore its client files first.")
     tor.verify_clients_loadable(tor_bin)   # fail closed, before anything is published
     units_changed = _install_units(services, tor_bin, settings.host("auto_updates"))
     _container_sandbox_compat(services, state)
     save_state(state)
 
-    # ---- firewall before anything listens on the tor side
-    if settings.host("firewall"):
-        host.apply_firewall(services, ssh, settings.allow_ports, state)
-        if state.get("firewall") == "applied":
-            services.enable(UNIT_FIREWALL if services.kind == "systemd" else "onionlab-firewall")
-    else:
-        _disable_firewall(services, state)
-    save_state(state)
+    # ---- firewall at boot (its rules are already active since the start)
+    if state.get("firewall") == "applied":
+        services.enable(UNIT_FIREWALL if services.kind == "systemd" else "onionlab-firewall")
 
     # ---- refuse a weaker platform unless told otherwise (before publishing)
     weaker = []
@@ -545,6 +620,8 @@ def install(args) -> int:
                       % ", ".join(state["sandbox_relaxed"]))
     if services.kind != "systemd":
         weaker.append("no systemd: services run without systemd's sandboxing")
+    if state.get("volatile_logs") == "unverified":
+        weaker.append("system logs could not be switched to memory-only here")
     if state.get("firewall") != "applied":
         weaker.append("no firewall: inbound ports are not filtered and the app's outbound "
                       "block relies on %s alone"
@@ -611,12 +688,11 @@ def install(args) -> int:
         if settings.host("auto_updates"):
             services.enable(TIMER_UPDATE, now=True)
             if settings.host("updates_via_tor"):
-                _disable_direct_updaters(services, state)
+                _disable_direct_updaters(services, state)   # again: packages may add timers
         else:
             services.disable(TIMER_UPDATE)
     else:
-        _ensure_openrc_cron(services)
-    hardening.apply(settings, services, state)
+        _ensure_openrc_cron(services, state)
 
     state.update({"install_complete": True, "version": __version__,
                   "init": services.kind, "family": distro.family})
@@ -702,6 +778,9 @@ def _disable_direct_updaters(services: Services, state: dict) -> None:
             if unit not in disabled:
                 disabled.append(unit)
             info("disabled %s (it would update directly; onionlab updates through Tor)" % unit)
+        state_now = run(["systemctl", "is-enabled", unit], check=False).stdout.strip()
+        if state_now in ("enabled", "enabled-runtime") or services.is_active(unit):
+            raise Fatal("could not switch off %s (it would update directly)" % unit)
 
 
 def _disable_firewall(services: Services, state: dict) -> None:
@@ -711,9 +790,10 @@ def _disable_firewall(services: Services, state: dict) -> None:
         state["firewall"] = "disabled"
 
 
-def _ensure_openrc_cron(services: Services) -> None:
+def _ensure_openrc_cron(services: Services, state: dict) -> None:
     if not services.is_enabled("crond"):
         services.enable("crond", now=True)
+        state["enabled_crond"] = True
 
 
 def _print_summary(address: str, generated, quiet: bool) -> None:

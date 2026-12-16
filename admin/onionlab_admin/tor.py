@@ -18,7 +18,7 @@ import subprocess
 import tempfile
 import threading
 
-from .common import (APP_SOCKET, CLIENTS_DIR, CONTROL_SOCKET, COOKIE_PATH, ETC_DIR, HS_DIR, TOR_DATA_DIR,
+from .common import (APP_SOCKET, CLIENTS_DIR, CONTROL_SOCKET, COOKIE_PATH, HS_DIR, TOR_DATA_DIR,
                      TOR_USER, Fatal, chown_tree, ensure_dir, gid, run, uid, which, write_file)
 
 MIN_TOR = (0, 4, 8)          # PoW defenses, vanguards-lite, current HS v3 code
@@ -136,6 +136,15 @@ def prepare_dirs() -> None:
 
 # ------------------------------------------------------------ client auth
 
+_P = 2 ** 255 - 19
+# u-coordinates of the X25519 points of small order (and their p-offsets).
+LOW_ORDER_X25519 = {
+    0, 1, _P - 1,
+    325606250916557431795983626356110631294008115727848805560023387167927233504,
+    39382357235489614581723060781553021112529911719440698176882885853963445705823,
+}
+
+
 def normalize_client_key(text: str) -> str:
     """Accept a bare base32 x25519 public key or a ``descriptor:x25519:KEY``
     line; return the canonical upper-case key or raise Fatal."""
@@ -146,8 +155,13 @@ def normalize_client_key(text: str) -> str:
     if not X25519_B32_RE.match(key):
         raise Fatal("invalid client-auth public key %r: expected 52 base32 characters "
                     "(the x25519 *public* key)" % text.strip())
-    if len(base64.b32decode(key + "====")) != 32:
+    raw = base64.b32decode(key + "====")
+    if len(raw) != 32:
         raise Fatal("invalid client-auth public key (does not decode to 32 bytes)")
+    # Low-order X25519 points give a predictable shared secret: refuse them.
+    point = int.from_bytes(raw, "little") & ((1 << 255) - 1)
+    if point % (2 ** 255 - 19) in LOW_ORDER_X25519:
+        raise Fatal("invalid client-auth public key (a weak, low-order point)")
     return key
 
 
@@ -185,17 +199,20 @@ def remove_client(name: str) -> None:
     os.unlink(path)
 
 
-ACCESS_MODE_PATH = ETC_DIR + "/access"
+# Kept with the identity (uninstall keeps both; --purge removes both).
+ACCESS_MODE_PATH = TOR_DATA_DIR + "/access-mode"
 
 
-def access_mode() -> str:
-    """'private' (client authorization required) or 'public'."""
+def access_mode():
+    """'private' (client authorization required), 'public', or None when
+    the record is missing, unreadable or invalid (then nothing is
+    published: unknown never means public)."""
     try:
         with open(ACCESS_MODE_PATH, encoding="utf-8") as fh:
             mode = fh.read().strip()
     except OSError:
-        return "public"
-    return "private" if mode == "private" else "public"
+        return None
+    return mode if mode in ("private", "public") else None
 
 
 def set_access_mode(mode: str) -> None:
@@ -219,8 +236,12 @@ def verify_clients_loadable(binary: str) -> None:
     """
     expected = sorted(n for n in os.listdir(CLIENTS_DIR) if n.endswith(".auth")) \
         if os.path.isdir(CLIENTS_DIR) else []
+    mode = access_mode()
+    if mode is None:
+        raise Fatal("the service's access mode (%s) is missing or invalid; refusing to "
+                    "publish (re-run install.sh to set it)" % ACCESS_MODE_PATH)
     if not expected:
-        if access_mode() == "private":
+        if mode == "private":
             raise Fatal("this onion service is private but has no client authorization files; "
                         "refusing to publish it to everyone")
         return

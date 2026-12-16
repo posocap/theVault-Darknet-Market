@@ -82,6 +82,11 @@ class SQLiteAuth:
         self.idle_timeout = int(options.get("session_idle_seconds", 2 * 3600))
         self.max_age = int(options.get("session_max_seconds", 24 * 3600))
         self._hash_slots = threading.BoundedSemaphore(int(options.get("max_concurrent_hashes", 2)))
+        self.max_accounts = int(options.get("max_accounts", 100000))
+        # Per-username failed-login throttle (in memory; applies to unknown
+        # names exactly like real ones, so it reveals nothing).
+        self._fails: dict = {}
+        self._fails_lock = threading.Lock()
         self._dummy_hash = hash_password(secrets.token_urlsafe(16))
         db = self._connect()
         try:
@@ -109,6 +114,12 @@ class SQLiteAuth:
             return "Password: %d-%d characters." % (MIN_PASSWORD, MAX_PASSWORD)
         if password.strip().lower() == username:
             return "Password must not be your username."
+        db = self._connect()
+        try:
+            if db.execute("SELECT COUNT(*) FROM users").fetchone()[0] >= self.max_accounts:
+                return "Registration is closed."
+        finally:
+            db.close()
         with self._hash_slots:
             pw_hash = hash_password(password)
         db = self._connect()
@@ -121,8 +132,31 @@ class SQLiteAuth:
             db.close()
         return None
 
+    FAIL_FREE, LOCK_BASE, LOCK_MAX, FAILS_TRACKED = 5, 60, 3600, 50000
+
+    def _locked(self, username: str) -> bool:
+        with self._fails_lock:
+            entry = self._fails.get(username)
+            return bool(entry and entry[1] > time.monotonic())
+
+    def _record(self, username: str, success: bool) -> None:
+        with self._fails_lock:
+            if success:
+                self._fails.pop(username, None)
+                return
+            count = self._fails.get(username, (0, 0))[0] + 1
+            until = 0
+            if count >= self.FAIL_FREE:
+                until = time.monotonic() + min(self.LOCK_MAX,
+                                               self.LOCK_BASE * 2 ** (count - self.FAIL_FREE))
+            if len(self._fails) >= self.FAILS_TRACKED and username not in self._fails:
+                self._fails.pop(next(iter(self._fails)))
+            self._fails[username] = (count, until)
+
     def authenticate(self, username: str, password: str):
         username = self.normalize(username)
+        if self._locked(username):
+            return None                       # too many failures: try later
         row = None
         if USERNAME_RE.match(username) and len(password) <= MAX_PASSWORD:
             db = self._connect()
@@ -133,7 +167,19 @@ class SQLiteAuth:
                 db.close()
         with self._hash_slots:
             ok = verify_password(password[:MAX_PASSWORD], row[2] if row else self._dummy_hash)
-        return User(row[0], row[1]) if (row and ok) else None
+        self._record(username, bool(row and ok))
+        if not (row and ok):
+            return None
+        if not row[2].startswith("scrypt$%d$%d$%d$" % (SCRYPT_N_LOG2, SCRYPT_R, SCRYPT_P)):
+            # Stored with older parameters: upgrade it now that we have the password.
+            with self._hash_slots:
+                fresh = hash_password(password[:MAX_PASSWORD])
+            db = self._connect()
+            try:
+                db.execute("UPDATE users SET pw_hash=? WHERE id=?", (fresh, row[0]))
+            finally:
+                db.close()
+        return User(row[0], row[1])
 
     # ------------------------------------------------------------ sessions
     @staticmethod

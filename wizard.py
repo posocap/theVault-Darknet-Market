@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import re
 import sys
 import tempfile
@@ -243,9 +244,16 @@ def interactive() -> int:
             lines.append(line)
         text = set_value(text, "tor", "bridge_lines", "\n    ".join([""] + lines))
 
-    with open(CONFIG, "w", encoding="utf-8") as fh:
+    # Atomic, with the previous file kept as onionlab.ini.bak.
+    if os.path.exists(CONFIG):
+        shutil.copy2(CONFIG, CONFIG + ".bak")
+    tmp = CONFIG + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
         fh.write(text)
-    print("\nWrote config/onionlab.ini.")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, CONFIG)
+    print("\nWrote config/onionlab.ini (previous version: onionlab.ini.bak).")
     status = check()
     if status != 0:
         return status
@@ -273,6 +281,16 @@ def interactive() -> int:
 
 def check() -> int:
     from onionlab_app.config import ConfigError, build
+    # The server-side settings ([tor], [host]) are validated by the same code
+    # the installer runs, so a typo fails here rather than on the server.
+    sys.path.insert(0, os.path.join(REPO, "admin"))
+    from onionlab_admin.common import Fatal
+    from onionlab_admin.settings import Settings
+    try:
+        Settings.load(CONFIG)
+    except Fatal as exc:
+        print("check FAILED: %s" % exc)
+        return 1
     with tempfile.TemporaryDirectory() as state:
         try:
             _app, cfg = build(CONFIG, SITE, state)
@@ -287,14 +305,18 @@ def check() -> int:
 def preview(port: int) -> int:
     from onionlab_app.config import ConfigError, build
     from onionlab_app.server import Limits, run
-    state = tempfile.mkdtemp(prefix="onionlab-preview-")
-    try:
-        wsgi, _cfg = build(CONFIG, SITE, state)
-    except (ConfigError, OSError, ValueError) as exc:
-        print("cannot start preview: %s" % exc)
-        return 1
-    print("Preview: http://127.0.0.1:%d/   (Ctrl+C to stop; data in %s is temporary)" % (port, state))
-    run(wsgi, "127.0.0.1", port, Limits(), proxy_protocol=False)
+    with tempfile.TemporaryDirectory(prefix="preview-") as state:   # removed afterwards
+        try:
+            wsgi, _cfg = build(CONFIG, SITE, state)
+        except (ConfigError, OSError, ValueError) as exc:
+            print("cannot start preview: %s" % exc)
+            return 1
+        print("Preview: http://127.0.0.1:%d/   (Ctrl+C to stop; test accounts are discarded)"
+              % port)
+        try:
+            run(wsgi, "127.0.0.1", port, Limits(), proxy_protocol=False)
+        except KeyboardInterrupt:
+            pass
     return 0
 
 
@@ -303,8 +325,11 @@ def main() -> int:
     if len(sys.argv) > 1 and sys.argv[1] == "bundle":
         import bundle
         return bundle.main(sys.argv[2:])
+    if len(sys.argv) > 1 and sys.argv[1] == "vanity":
+        import vanity
+        return vanity.main(sys.argv[2:])
     parser.add_argument("command", nargs="?", default="setup",
-                        choices=("setup", "check", "preview", "bundle"))
+                        choices=("setup", "check", "preview", "bundle", "vanity"))
     parser.add_argument("--port", type=int, default=8080, help="preview port (default 8080)")
     args = parser.parse_args()
     if sys.version_info < (3, 9):

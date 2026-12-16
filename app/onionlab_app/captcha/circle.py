@@ -84,6 +84,8 @@ def png_decode(data: bytes) -> tuple:
         body = data[pos + 8:pos + 8 + length]
         pos += 12 + length
         if tag == b"IHDR":
+            if len(body) != 13:
+                raise ConfigError("background_image: malformed PNG header")
             header = struct.unpack(">IIBBBBB", body)
         elif tag == b"IDAT":
             idat.append(body)
@@ -98,8 +100,16 @@ def png_decode(data: bytes) -> tuple:
                           "PNG (re-save it without palette or interlacing)")
     if not (0 < width <= 4096 and 0 < height <= 4096):
         raise ConfigError("background_image is too large (max 4096x4096)")
-    raw = zlib.decompress(b"".join(idat))
     stride = width * channels
+    expected = height * (stride + 1)
+    # Bounded: a tiny compressed file must not inflate into gigabytes.
+    try:
+        inflater = zlib.decompressobj()
+        raw = inflater.decompress(b"".join(idat), expected)
+    except zlib.error:
+        raise ConfigError("background_image: corrupt PNG data")
+    if len(raw) != expected or inflater.unconsumed_tail:
+        raise ConfigError("background_image: PNG data does not match its size")
     out, prev = bytearray(width * height * 3), bytearray(stride)
     for y in range(height):
         kind, line = raw[y * (stride + 1)], bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
@@ -323,10 +333,18 @@ class OpenCircleCaptcha:
         self.id_field = token(secret, "open-id", 6)
         self.click_field = token(secret, "open-click", 6)
         self.css_class = token(secret, "open-class", 7)
-        self.ttl = int(options.get("ttl_seconds", 600))
-        self.max_pending = int(options.get("max_pending", 20000))
+        try:
+            self.ttl = int(options.get("ttl_seconds", 600))
+            self.max_pending = int(options.get("max_pending", 20000))
+        except ValueError:
+            raise ConfigError("captcha ttl_seconds and max_pending must be whole numbers")
+        if not (30 <= self.ttl <= 3600 and 100 <= self.max_pending <= 1000000):
+            raise ConfigError("captcha ttl_seconds must be 30-3600 and max_pending 100-1000000")
         self._pending: "collections.OrderedDict[str, tuple]" = collections.OrderedDict()
         self._lock = threading.Lock()
+        # Recently drawn pictures: a reload costs nothing (drawing is the
+        # expensive part, and the picture for a challenge never changes).
+        self._rendered: "collections.OrderedDict[str, bytes]" = collections.OrderedDict()
 
     def _purge(self, now: float) -> None:
         while self._pending:
@@ -357,6 +375,7 @@ class OpenCircleCaptcha:
         cid = form.get(self.id_field, "")
         with self._lock:
             entry = self._pending.pop(cid, None)  # single use, solved or not
+            self._rendered.pop(cid, None)
         if entry is None:
             return False
         _seed, (cx, cy, r), expires = entry
@@ -379,7 +398,15 @@ class OpenCircleCaptcha:
             entry = self._pending.get(name[:-4])
         if entry is None or time.monotonic() > entry[2]:
             return text_response("404 Not Found\n", 404)
-        png, _target = render(random.Random(entry[0]), self.style)
+        cid = name[:-4]
+        with self._lock:
+            png = self._rendered.get(cid)
+        if png is None:
+            png, _target = render(random.Random(entry[0]), self.style)
+            with self._lock:
+                self._rendered[cid] = png
+                while len(self._rendered) > 256:
+                    self._rendered.popitem(last=False)
         return Response(png, 200, "image/png")
 
     def routes(self) -> dict:

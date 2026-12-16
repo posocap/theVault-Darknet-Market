@@ -12,6 +12,7 @@ import hmac
 import html
 import mimetypes
 import os
+import stat
 import secrets
 import string
 import urllib.parse
@@ -289,22 +290,34 @@ class StaticFiles:
         if any(p in (".", "..") or p.startswith(".") or "\x00" in p or "\\" in p for p in parts):
             return None
         path = os.path.realpath(os.path.join(self.root, *parts))
+        if os.path.isdir(path):
+            # Resolve the index too: it could itself be a symlink pointing out.
+            path = os.path.realpath(os.path.join(path, self.index))
         if path != self.root and not path.startswith(self.root + os.sep):
             return None
-        if os.path.isdir(path):
-            path = os.path.join(path, self.index)
-        return path if os.path.isfile(path) else None
+        try:
+            if not stat.S_ISREG(os.stat(path).st_mode):     # no devices, FIFOs, sockets
+                return None
+        except OSError:
+            return None
+        return path
 
     def response(self, rel: str) -> Response | None:
         path = self.resolve(rel)
         if path is None:
             return None
-        if os.path.getsize(path) > self.max_bytes:
-            return None
         ext = os.path.splitext(path)[1].lower()
         ctype = _EXTRA_TYPES.get(ext) or mimetypes.guess_type(path)[0] or "application/octet-stream"
-        with open(path, "rb") as fh:
-            data = fh.read()
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            return None
+        with os.fdopen(fd, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                return None
+            data = fh.read(self.max_bytes + 1)      # bounded even if it grew
+        if len(data) > self.max_bytes:
+            return None
         resp = Response(data, 200, ctype)
         resp.set_header("Cache-Control", "max-age=300")
         return resp

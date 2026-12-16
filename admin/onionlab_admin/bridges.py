@@ -27,8 +27,12 @@ import ipaddress
 import json
 import re
 import secrets
+import time
 import urllib.parse
 import urllib.request
+
+# Never an ambient proxy from the environment.
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 from .common import Fatal, ok, warn, which
 
@@ -36,6 +40,8 @@ MOAT_SETTINGS = "https://bridges.torproject.org/moat/circumvention/settings"
 MOAT_DEFAULTS = "https://bridges.torproject.org/moat/circumvention/defaults"
 TRANSPORTS = ("obfs4", "webtunnel")
 MAX_BRIDGES = 4
+_HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+"
+                          r"[a-zA-Z]{2,63}$")
 KNOWN_PARAMS = {"obfs4": {"cert", "iat-mode"},
                 "webtunnel": {"url", "ver", "servername", "utls"}}
 # Never identify onionlab on the wire (Tor Browser's user agent).
@@ -82,13 +88,16 @@ def parse_line(line: str):
             url.port
         except ValueError:
             return None
-        try:
-            if not ipaddress.ip_address(url.hostname).is_global:
-                return None
-        except ValueError:
-            if "." not in url.hostname or url.hostname.endswith((".local", ".internal",
-                                                                 ".localhost", ".onion")):
-                return None
+        for name in (url.hostname, params.get("servername")):
+            if name is None:
+                continue
+            try:
+                if not ipaddress.ip_address(name).is_global:
+                    return None
+            except ValueError:
+                if not _HOSTNAME_RE.match(name) or name.endswith((".local", ".internal",
+                                                                  ".localhost", ".onion")):
+                    return None
     return transport, host.strip("[]"), int(port), fpr, params
 
 
@@ -107,7 +116,7 @@ def _moat(url: str, body: dict) -> dict:
     req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
                                  headers={"Content-Type": "application/vnd.api+json",
                                           "User-Agent": GENERIC_UA})
-    with urllib.request.urlopen(req, timeout=30) as resp:  # TLS verified by default
+    with _NO_PROXY_OPENER.open(req, timeout=30) as resp:  # TLS verified by default
         return json.loads(resp.read(1024 * 1024).decode())
 
 
@@ -154,6 +163,32 @@ def _normalize(line: str) -> str:
     return line[7:].strip() if line.lower().startswith("bridge ") else line
 
 
+BAD_FOR = 14 * 86400      # a failed bridge may be retried after two weeks
+
+
+def bad_keys(state: dict) -> list:
+    """Keys of bridges marked bad within BAD_FOR (older marks expire; the
+    old plain-list format counts as just marked)."""
+    now = time.time()
+    keys = []
+    for entry in state.get("bad_bridges", []):
+        if isinstance(entry, list) and len(entry) == 2:
+            if now - entry[1] < BAD_FOR:
+                keys.append(entry[0])
+        elif isinstance(entry, str):
+            keys.append(entry)
+    return keys
+
+
+def mark_bad(state: dict, lines: list) -> None:
+    """Remember bridges tor could not bootstrap through (newest 200 kept)."""
+    now = time.time()
+    new = {key(l) for l in lines}
+    kept = [e for e in state.get("bad_bridges", [])
+            if isinstance(e, list) and len(e) == 2 and e[0] not in new and now - e[1] < BAD_FOR]
+    state["bad_bridges"] = (kept + [[k, now] for k in sorted(new)])[-200:]
+
+
 def select(mode: str, manual_lines: list, exclude=(), pool=None) -> list:
     """Return validated, working bridge lines for ``mode`` (may raise Fatal).
 
@@ -170,14 +205,15 @@ def select(mode: str, manual_lines: list, exclude=(), pool=None) -> list:
         candidates = pool if pool is not None else fetch(supported)
     else:
         candidates = manual_lines
-    parsed, rejected, skipped = [], 0, 0
+    parsed, rejected, skipped, seen = [], 0, 0, set()
     for line in candidates:
         p = parse_line(line)
         if p is None or p[0] not in supported:
             rejected += 1
         elif key(line) in exclude:
             skipped += 1
-        else:
+        elif key(line) not in seen:          # duplicates would only waste slots
+            seen.add(key(line))
             parsed.append((_normalize(line), p))
     if rejected:
         warn("%d bridge line(s) were invalid or need an unavailable transport; skipped" % rejected)

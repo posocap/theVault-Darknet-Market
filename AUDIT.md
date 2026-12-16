@@ -13,12 +13,26 @@ VPS. The demo pieces are meant to be replaced by the operator (§3).
 
 **Protected:** the link between the onion address and the server's IP
 address, against visitors, other onion services, network observers short
-of a global passive adversary, and a compromised web application.
+of a global passive adversary, other local accounts, and a compromised web
+application (which has no network access at all, §2.5).
+
+**What the hosting provider can and cannot see** (no blanket invisibility
+is claimed):
+* With an offline bundle (required unless `--allow-direct`) and bridges
+  (default): the server makes no package downloads and no requests to
+  torproject.org; its Tor traffic goes to bridges (obfs4/webtunnel), and
+  updates go through a separate Tor client. Remaining clearnet traffic:
+  NTP (chrony, only if nothing else syncs the clock), DNS/TLS for webtunnel
+  bridge hosts (inherent to webtunnel), and the operator's own SSH.
+* Not hidden: traffic volume and timing; the fact that the VM runs
+  *something* behind bridges; and everything on the VM itself. A provider
+  that inspects the VM's disk or memory can see tor, its keys and this
+  software. That is out of scope; it needs a host you control.
 
 **Not protected:** a compromised host or operator, a global passive
-adversary, the hosting provider (who sees the VPS and its Tor traffic
-volume), and content the operator publishes. Host hardening (§2.7) reduces
-host-compromise risk; it does not eliminate it.
+adversary, a provider inspecting the VM, and content the operator
+publishes. Host hardening (§2.7) reduces host-compromise risk; it does not
+eliminate it.
 
 ## 2. Design decisions
 
@@ -106,9 +120,14 @@ Standard-library WSGI stack:
   HTTP inside the onion; `Secure` breaks non-Tor-Browser clients).
 - CSRF: double-submit, HMAC-bound to a per-install secret.
 
-The systemd sandbox denies **all** non-loopback IP traffic
-(`IPAddressDeny=any`, `IPAddressAllow=localhost`), so even a compromised app
-cannot reveal the server's IP by connecting out. The app has no access to
+The app listens on a Unix socket only tor may open (group `onionlab-web`;
+tor's `HiddenServicePort 80 unix:…`), never on TCP, and requires tor's PROXY
+line, so other local accounts cannot reach it or bypass client
+authorization. It has no network at all (`PrivateNetwork=yes`,
+`RestrictAddressFamilies=AF_UNIX`) and the firewall rejects any IP traffic
+from its uid (the enforcement on OpenRC), so even a compromised app cannot
+reveal the server's IP by connecting out. It reads `app.ini`, which has no
+bridge lines or host settings. The app has no access to
 tor's files or control socket (v0.1's app held the control cookie, which
 allows `GETINFO address`).
 
@@ -230,55 +249,73 @@ The live key is backed up to `/var/lib/onionlab/identity-backup-*` (root,
 address. Export writes a 0700 directory and warns that it is the secret key.
 
 ### 2.10b Bridges (stealth from the hosting network)
-`[tor] bridges = none|auto|manual`. Only obfs4 and webtunnel (lyrebird or
-obfs4proxy); snowflake/meek are deliberately excluded (CDN-brokered, designed
-for censored clients). Lines are parsed against a strict grammar (transport,
-literal IP, port, 40-hex fingerprint, `key=value` params; obfs4 requires
-`cert=`, webtunnel an `https://` url) so a line can never inject torrc
-options. Each bridge is tested (TCP for obfs4, TLS certificate validation for
-webtunnel — expired certificates are a real failure mode) and at most 4 are
-used. `auto` reuses saved bridges that still answer, so re-installs do not
-query the bridge service again; the watchdog refetches when tor cannot
-bootstrap for 20 minutes. Bridges become the service's entry guards.
-Stealth caveat: `auto` makes one request to bridges.torproject.org, and the
-Debian Tor repo is on torproject.org too; `manual` + `tor_repo = no` avoids
-both. Fedora packages obfs4proxy as `obfs4` (obfs4 only, no webtunnel); the
-installer maps the name per family. Moat client written
-independently (legalprivacy's is GPL-3.0; onionlab is MIT).
+`[tor] bridges = auto` (default) | `manual` | `none` (`none` connects to the
+Tor network directly and needs `--allow-direct`). obfs4 and webtunnel only
+(lyrebird or obfs4proxy; Fedora's package is `obfs4`, obfs4 only);
+snowflake/meek excluded (CDN-brokered, built for censored clients). Lines
+are parsed against a strict grammar so a line can never inject torrc
+options, with known parameters only, no duplicates, obfs4 addresses that
+are global (no loopback/LAN/metadata), and webtunnel URL/servername hosts
+that are public hostnames or global IPs (the webtunnel address itself is a
+placeholder; bridges are keyed by URL host). **No probing:** candidates are
+never test-connected from the server (that showed the provider a burst of
+connections to bridge addresses); up to 4 are chosen at random, spread over
+transport types, duplicates collapsed. Tor's own bootstrap is the test:
+install watches it and, if a set stalls (no progress for 2 min or not done
+in 5), marks it bad (marks expire after 14 days) and tries another, up to 4
+rounds. With a bundle, candidates are the bundle's spares and the server
+never contacts bridges.torproject.org; without one (`--allow-direct`) it
+makes one Moat request (generic User-Agent; one more to the defaults
+endpoint only if the first returns none). The watchdog has no network: it
+can only switch to unused bundle spares (`ReadWritePaths=/etc/onionlab` to
+rewrite torrc); with none left it reports "recovery required". The update
+client uses bundle spares the service is not using when available.
 
 ### 2.10c Offline bundles and updates through Tor
-Goal: the hosting provider never sees the server fetch tor, its transports
-or anything from torproject.org; the operator's own network does not see a
-download set matching the server.
-* `bundle.py` (via `wizard.py bundle`) runs on the operator's computer, in a
-  disposable container of the exact target distribution/version/arch.
-  Debian/Ubuntu: `apt-cache depends --recurse` closure, downloaded with
-  `apt-get download` (apt verifies every hash against the signed Release);
-  the Tor Project key is fingerprint-checked in the container. RPM: `dnf
-  download --resolve --alldeps`; distribution GPG keys are shipped and the
-  server installs with `gpgcheck=1`. The whole closure ships, so a server
-  with older libraries still installs; it installs only what is missing.
-* Decoys: 10–24 random everyday packages from a ~50-name pool, shuffled into
-  the same download batch, then discarded. Downloads use local Tor when it
-  answers on 9050/9150 (or `--proxy`); without it the builder says the
-  download is direct. Spare bridges are fetched here too (all transports).
-* `offline.Bundle` verifies manifest SHA-256 for every file, rejects unlisted
-  files and symlinks, and refuses a bundle for another distro/version/arch.
-  With a bundle, `Packages` sees only it (apt: private SourceParts/Lists;
-  dnf: private reposdir); a missing package is an error, never a download.
-  `install.sh` verifies `SHA256SUMS` with `sha256sum` before using the bundle
-  for Python. A copy is kept root-only in /var/lib/onionlab/bundle for
-  bridge refreshes.
-* `torclient.tor_proxy`: updates use a second tor (not the service's — keeps
-  client traffic out of the onion-service instance), persistent data dir
-  under /var/lib/onionlab-tor/update-client, loopback SOCKS + HTTP-tunnel
-  ports, same bridges, run as the tor user. apt via a temporary APT_CONFIG
-  (covers unattended-upgrade), dnf via `--setopt=proxy`, others via
-  ALL_PROXY/https_proxy. No direct fallback. Distro update timers (apt-daily,
-  dnf-makecache, dnf-automatic) are disabled and recorded for uninstall.
-* Not covered: NTP (chrony to public pools: ordinary traffic) and the initial
-  copy of the bundle (operator's SSH). Untested: SELinux enforcing with the
-  update client (binds loopback ports from the update service's domain).
+* **Building** (`bundle.py`, via `wizard.py bundle`), on the operator's
+  computer, in a disposable container of the exact target
+  distribution/version/arch (image pulled through the proxy; digest recorded;
+  `--image-digest` pins it). Debian/Ubuntu: `apt-cache depends --recurse`
+  closure fetched with `apt-get download` (apt checks every hash against the
+  signed Release); RPM: `dnf download --resolve --alldeps`. Every required
+  package must exist, and a **test install from the bundle alone** must
+  succeed in the container, or the build fails. Downloads go through local
+  Tor when a Tor SOCKS port answers (checked to really be Tor) or `--proxy`;
+  otherwise the builder says the download is direct. The container uses the
+  host network so it can reach the local Tor port (operator-side, trusted).
+  **Decoys** (10–24 random everyday packages, shuffled into the same batch,
+  then discarded) only make the operator's download set differ from the
+  server's; they are not an anonymity guarantee.
+* **Authenticity:** `manifest.json` and `SHA256SUMS` are signed with the
+  operator's SSH key (`ssh-keygen -Y sign`, namespace `package-bundle`). The
+  server accepts only a signature by a key that gives an administrator a
+  normal login (same rules as §2.7: no CA, forced-command or from= keys),
+  before any file is used, in Python and in `install.sh` (Python bootstrap)
+  alike. Every file must be listed (unlisted files and symlinks anywhere
+  are refused), the architecture/distribution/version must match, the
+  bundle may not be older than 180 days nor older than the last one
+  installed (rollback) unless `--allow-old-bundle`. RPM installs keep
+  `gpgcheck=1` against the distribution keys in the signed bundle; apt uses
+  a private file source (trusted only after the checks above) with
+  `APT_CONFIG` pointing `Dir::Etc::Parts` at an empty directory, so the
+  system's apt.conf.d hooks and proxies play no part; dnf runs
+  `--noplugins`. Repository configuration is generated in code; the Tor
+  Project key fingerprint is re-checked when gpg is present. Owner decision
+  (§6): a separate package-signing key instead of the admins' SSH keys.
+* **Updates through Tor** (`torclient.py`): a second tor, never the
+  service's, under its own account (`onionlab-upd`) and directory
+  (`/var/lib/onionlab-update`), as a transient systemd unit; its torrc
+  (bridge lines included) is a 0600 file. Its ports are chosen and guarded by
+  an nftables rule (only root and `_apt` may connect) BEFORE it starts, it
+  must report exactly those ports over its control socket (SAFECOOKIE, pinned
+  cookie file), and it is stopped before the rule is lifted. The update
+  service itself is confined to localhost (`IPAddressDeny=any`), so a package
+  tool that ignored the proxy fails instead of fetching directly. apt via a
+  temporary `APT_CONFIG` (covers unattended-upgrade), dnf via
+  `--setopt=proxy`; other package managers only under systemd. No direct
+  fallback. Distro update timers (apt-daily, dnf-makecache, dnf-automatic)
+  are disabled before tor first starts and re-enabled at uninstall, after
+  the Tor repository source is removed.
 
 ### 2.11 Post-quantum ("harvest now, decrypt later") inventory
 
@@ -325,7 +362,8 @@ touching the running service. See `site/README.md`.
 
 ## 5. Test evidence (2026-12-15)
 
-**Unit tests:** `python3 -m unittest discover -s tests/unit`: 56 tests
+**Unit tests:** `python3 -m unittest discover -s tests/unit` (count in the
+latest commit message); among them
 (HTTP parser and limits incl. slowloris, connection cap and per-circuit rate
 limits on a live socket; PROXY v1; static-file escape attempts; template
 escaping; CSRF; captcha single-use/expiry/bounds/PNG validity; scrypt auth,
@@ -370,29 +408,51 @@ ProtectHostname/ProtectKernelTunables/ProtectControlGroups to a non-root
 service, and cgroup-BPF IP filtering is not enforced; onionlab detects both
 and reports them in `status` (a VM gets the full sandbox).
 
-## 6. Open questions for the next reviewer
+## 6. Open questions and owner decisions
 
-- **OQ-1 (highest value): Fedora on a real VM with SELinux enforcing.** All
-  Fedora evidence above is from containers (no SELinux inside). Policy
-  analysis (`sesearch`, Fedora 43) says the fcontext approach works:
-  `tor_t` may connect to any `port_type`, manage `sock_file` in
-  `tor_var_lib_t`/`tor_var_run_t`, execute `bin_t` (lyrebird). The
-  development machine has SELinux enforcing but still carries the v0.1 install
-  and an unrelated user-space relay (the installer correctly refuses there
-  without `--allow-relay-host`); the v0.1 removal needs the owner's go-ahead.
-- **OQ-2:** the built-in captcha is OCR-breakable by design; replace it for
-  production (the interface is documented in `site/README.md`).
-- **OQ-3:** Rocky 9 (EPEL) and Arch runs: see the final batch results in the
-  commit message / handoff; openSUSE is untested (SELinux-by-default
-  Tumbleweed is the interesting case).
-- **OQ-4:** bridges on Fedora/RHEL: no packaged pluggable transport.
+- **OQ-1 (highest value): Fedora/Rocky on a real VM with SELinux
+  enforcing.** Containers cannot test it. Open points: the tor unit's
+  ExecStartPre/ExecReload client check runs Python in the unit's domain, not
+  `tor_t`; the update client's transient unit may transition to `tor_t`
+  (labels are set for `/var/lib/onionlab-update`); `tor_t` connecting to the
+  app's Unix socket in `/run/onionlab-app`. Needs a disposable Fedora VM (the
+  development machine runs the owner's relay, so it is not used).
+- **OQ-2:** the built-in captchas are filters, not walls (§2.6); pair with
+  tor's PoW defense (on by default) or replace them.
+- **OQ-3:** Rocky 9 and Arch have no current passing integration run;
+  openSUSE is untested.
+- **OQ-4 (owner):** a dedicated package-signing key instead of admin SSH
+  keys for bundles.
 - **OQ-5:** Tor's circuit/onion-service handshakes are not post-quantum
-  (upstream); revisit when tor ships a PQ ntor/HS proposal.
-- **OQ-6:** the app server is one-request-per-connection by design. A larger
-  site should run its WSGI app under a production server that understands
-  PROXY protocol v1, or set `[app] proxy_protocol = no` (losing per-circuit
-  rate limits).
-- **OQ-7:** Arch is not auto-updated (partial upgrades unsupported). An
-  operator must run `pacman -Syu`; the watchdog then restarts tor.
-- **OQ-8:** full vanguards (not just vanguards-lite) is not available in
-  C-tor; it is the next meaningful guard-discovery defense when it ships.
+  (upstream).
+- **OQ-6:** the app server is one-request-per-connection by design; larger
+  sites should put their app behind a production server that speaks PROXY
+  v1 on a Unix socket.
+- **OQ-7:** Arch is not auto-updated (partial upgrades unsupported).
+- **OQ-8:** full vanguards is not available in C-tor.
+- **OQ-9 (owner): EndGame.** Its V3.5 setup builds nginx/LuaJIT on the
+  server, uses Debian 12 only, opens a TCP/world-writable control port and
+  ships no license; integrating it as-is would break several rules above.
+  Proposed: a native "front" layer with its ideas (queue, signed access
+  cookie, circuit-kill helper) or EndGame on a separate front server.
+
+## 7. Round-2 audit resolution (AUDIT-*-7030d20 / af9c4bf)
+
+| finding | resolution |
+|---|---|
+| ChatGPT-1 root controller trusts peer cookie path | pinned cookie per instance, O_NOFOLLOW regular 32-byte file owned by the instance user, SAFECOOKIE (`torctl.py`) |
+| ChatGPT-2 access mode fails open | mode stored with the identity; missing/invalid = refuse to start; existing identity w/o mode needs `--public`; client changes reload through ExecReload |
+| ChatGPT-3, Muse-4 SSH proof | keys parsed (no comments/CA/command=/from=/revoked, StrictModes), accounts sshd would refuse excluded, primary-group and sudoers admins, `PermitRootLogin no` kept, `sshd -T -C` per admin and client address, running daemon asked for its methods |
+| ChatGPT-4, Muse-2, Grok-1 direct-traffic gates | `bridges=none` needs `--allow-direct`; install.sh refuses to download Python without a bundle unless `--allow-direct`; running system tor refused unless `--stop-system-tor` (restored at uninstall); mask failure fatal; updaters disabled before tor starts and verified |
+| ChatGPT-5, Muse-5 verifier parity, replay | install.sh: same signer rules, full inventory, symlinks, arch, age; `created` timestamp, 180-day and rollback checks |
+| ChatGPT-6, Muse-1, Grok-2 watchdog refresh | bundle spares only, torrc writable for the watchdog, OSError handled, "recovery required" otherwise |
+| ChatGPT-7 lock suppresses firewall recovery | firewall checked/restored on every watchdog run; only other repairs take the lock; integrity = digest of the loaded table; restore uses current SSH ports |
+| ChatGPT-8, Muse-12 uninstall | jobs stopped first, `--yes` required non-interactively, repo removed before timers return, old records migrated, recorded users only, chrony/crond restored, sysctl prior values written back, lock inode kept, end state verified |
+| ChatGPT-9, Muse-6 update proxy lifetime | ports guarded before start, verified, tor stopped before unguard; separate bridges; unsupported managers refused off systemd |
+| ChatGPT-10, Muse-8/11, Grok-3 logs/config | journald restart checked; old journals reported (`--purge-old-logs`); admin log in /run, redacted; app gets `app.ini` without bridges, main config root-only; unknown settings refused |
+| ChatGPT-11, Muse-13 HTTP | head limit vs delimiter, `_` header names refused, empty Host refused, rate limit and per-circuit concurrency before parsing, 8 MB response cap, ASCII Content-Length, static index/special-file containment, login throttle, account cap, rehash, captcha PNG decoder bounded |
+| Muse-7 firewall | forward chain drops; only root/tor/update/_apt/time/network accounts may send off-host; UDP listeners checked in preflight; owners by executable and uid |
+| Muse-9 identity | import reads regular small files only; single backup kept; low-order client keys refused; import and client add roll back |
+| Muse-10, Grok-5 | failed install reported by the watchdog; exact tor version compare; `TimeoutStartSec=300` |
+| Muse-14 | `--image-digest`; closure test install; required packages enforced; Debian semanage; bridge dedupe/expiry/servername; Tor repo half-setup removed; firewall before chrony; SELinux via `/sys/fs/selinux`; Mageia-style fedora-likes refused before any change; wizard atomic save, full check, preview cleanup; CLI overrides persisted to the config |
+| Grok-6 chrony | kept (tor needs a correct clock); documented as remaining clearnet traffic in §1 |

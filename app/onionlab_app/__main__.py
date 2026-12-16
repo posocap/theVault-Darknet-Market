@@ -1,4 +1,4 @@
-"""Entry point: ``onionlab-app --config /etc/onionlab/onionlab.ini``."""
+"""Entry point: ``onionlab-app --config /etc/onionlab/app.ini``."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from .server import Limits, run
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="onionlab-app")
-    parser.add_argument("--config", default="/etc/onionlab/onionlab.ini")
+    parser.add_argument("--config", default="/etc/onionlab/app.ini")
     parser.add_argument("--site-dir", default="/usr/local/lib/onionlab/site")
     parser.add_argument("--state-dir", default=os.environ.get("STATE_DIRECTORY", "/var/lib/onionlab-app"))
     parser.add_argument("--host", default="127.0.0.1")

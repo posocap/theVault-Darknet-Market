@@ -30,6 +30,7 @@ import io
 import grp
 import ipaddress
 import os
+import re
 import signal
 import stat
 import socket
@@ -54,7 +55,8 @@ class Limits:
                  body_timeout: float = 15.0, write_timeout: float = 20.0,
                  max_head_bytes: int = 16384, max_headers: int = 64,
                  max_target_bytes: int = 4096, max_body_bytes: int = 65536,
-                 rate_per_second: float = 10.0, rate_burst: float = 40.0):
+                 rate_per_second: float = 10.0, rate_burst: float = 40.0,
+                 max_response_bytes: int = 8 * 1024 * 1024, max_per_circuit: int = 8):
         self.max_connections = max_connections
         self.head_timeout = head_timeout
         self.body_timeout = body_timeout
@@ -65,6 +67,10 @@ class Limits:
         self.max_body_bytes = max_body_bytes
         self.rate_per_second = rate_per_second
         self.rate_burst = rate_burst
+        self.max_response_bytes = max_response_bytes
+        # Concurrent connections one Tor circuit may hold (the rest of the
+        # slots stay available to everyone else).
+        self.max_per_circuit = max_per_circuit
 
 
 class HttpError(Exception):
@@ -170,6 +176,10 @@ def parse_head(head: bytes, limits: Limits):
         name, sep, value = line.partition(":")
         if not sep or not name or any(ch not in _TOKEN_CHARS for ch in name):
             raise HttpError(400)
+        if "_" in name:
+            # "X-A" and "X_A" would both become HTTP_X_A for the app: refuse
+            # the ambiguity rather than let one shadow the other.
+            raise HttpError(400)
         name = name.lower()
         value = value.strip(" \t")
         if any(ord(ch) < 0x20 and ch != "\t" or ord(ch) == 0x7F for ch in value):
@@ -183,6 +193,8 @@ def parse_head(head: bytes, limits: Limits):
     if "transfer-encoding" in headers:
         raise HttpError(501)  # no chunked request bodies; forms are small
     if version == "HTTP/1.1" and "host" not in headers:
+        raise HttpError(400)
+    if "host" in headers and not headers["host"]:
         raise HttpError(400)
     return method, target, version, headers
 
@@ -205,6 +217,8 @@ class Server:
         self._slots = threading.BoundedSemaphore(self.limits.max_connections)
         self._sock: socket.socket | None = None
         self._stopping = threading.Event()
+        self._active: dict = {}
+        self._active_lock = threading.Lock()
 
     # ------------------------------------------------------------ lifecycle
     def bind(self) -> None:
@@ -226,14 +240,16 @@ class Server:
         except FileNotFoundError:
             pass
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        old = os.umask(0o177)
+        # 0660 from creation (no chown: the service runs with the socket's
+        # group as its primary group, and its syscall filter forbids chown).
+        old = os.umask(0o117)
         try:
             sock.bind(path)
         finally:
             os.umask(old)
-        if self.socket_group:
-            os.chown(path, -1, grp.getgrnam(self.socket_group).gr_gid)
-            os.chmod(path, 0o660)
+        if self.socket_group and os.stat(path).st_gid != grp.getgrnam(self.socket_group).gr_gid:
+            raise OSError("socket %s is not owned by group %s: run the app with that group"
+                          % (path, self.socket_group))
         sock.listen(256)
         self._sock = sock
 
@@ -278,6 +294,8 @@ class Server:
     def _recv_until(self, conn, buf: bytearray, marker: bytes, deadline: float, limit: int) -> int:
         while True:
             idx = buf.find(marker)
+            if idx > limit:
+                raise HttpError(431)          # the limit holds however it arrived
             if idx >= 0:
                 return idx
             if len(buf) > limit:
@@ -300,6 +318,8 @@ class Server:
         deadline = time.monotonic() + limits.head_timeout
         circuit_id = None
         method = "GET"
+        had_proxy = False
+        entered = None
         try:
             if self.proxy_protocol:
                 # tor writes the PROXY line first. On the Unix socket it is
@@ -308,23 +328,52 @@ class Server:
                 if self.unix_path and not buf.startswith(b"PROXY "):
                     raise HttpError(400, close_silently=True)
                 if buf.startswith(b"PROXY "):
+                    had_proxy = True
                     try:
                         circuit_id = parse_proxy_v1(bytes(buf[:end]))
                     except ValueError:
                         raise HttpError(400, close_silently=True)
                     del buf[:end + 2]
+            # Rate limit and per-circuit concurrency BEFORE spending anything
+            # on the request itself.
+            key = ("circuit", circuit_id) if circuit_id is not None else \
+                ("unknown",) if had_proxy else ("local",)
+            if not self.rate_limiter.allow(key):
+                raise HttpError(429)
+            if not self._enter(key):
+                raise HttpError(429)
+            entered = key
             end = self._recv_until(conn, buf, b"\r\n\r\n", deadline, limits.max_head_bytes)
             head, body_start = bytes(buf[:end]), bytes(buf[end + 4:])
             method, target, version, headers = parse_head(head, limits)
-            if not self.rate_limiter.allow(("circuit", circuit_id) if circuit_id is not None else "local"):
-                raise HttpError(429)
             body = self._read_body(conn, method, headers, body_start)
         except HttpError as err:
             if not err.close_silently:
                 self._send_error(conn, err.status, method)
+            self._leave(entered)
             return
-        environ = self._environ(method, target, version, headers, body, circuit_id)
-        self._run_app(conn, environ, method)
+        try:
+            environ = self._environ(method, target, version, headers, body, circuit_id)
+            self._run_app(conn, environ, method)
+        finally:
+            self._leave(entered)
+
+    def _enter(self, key) -> bool:
+        with self._active_lock:
+            if self._active.get(key, 0) >= self.limits.max_per_circuit:
+                return False
+            self._active[key] = self._active.get(key, 0) + 1
+            return True
+
+    def _leave(self, key) -> None:
+        if key is None:
+            return
+        with self._active_lock:
+            left = self._active.get(key, 1) - 1
+            if left > 0:
+                self._active[key] = left
+            else:
+                self._active.pop(key, None)
 
     def _read_body(self, conn, method: str, headers: dict, start: bytes) -> bytes:
         raw = headers.get("content-length")
@@ -332,7 +381,7 @@ class Server:
             if method == "POST":
                 raise HttpError(411)
             return b""
-        if not raw.isdigit() or len(raw) > 12:
+        if not re.fullmatch(r"[0-9]{1,12}", raw):
             raise HttpError(400)
         length = int(raw)
         if method != "POST" and length:
@@ -398,7 +447,13 @@ class Server:
         try:
             result = self.app(environ, start_response)
             try:
-                chunks = state.get("written", []) + [bytes(c) for c in result]
+                chunks, total = list(state.get("written", [])), 0
+                for chunk in result:
+                    chunks.append(bytes(chunk))
+                    total += len(chunks[-1])
+                    if total > self.limits.max_response_bytes:
+                        raise RuntimeError("response larger than %d bytes"
+                                           % self.limits.max_response_bytes)
             finally:
                 if hasattr(result, "close"):
                     result.close()

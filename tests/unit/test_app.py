@@ -525,5 +525,100 @@ class OpenCircleCaptchaTests(unittest.TestCase):
                 circle.OpenCircleCaptcha(bad, self.dir.name)
 
 
+
+
+class Round2HttpTests(unittest.TestCase):
+    def test_header_ambiguity_and_empty_host_refused(self):
+        from onionlab_app.server import HttpError, Limits, parse_head
+        lim = Limits()
+        for head in (b"GET / HTTP/1.1\r\nHost: x\r\nX_Forwarded: 1",
+                     b"GET / HTTP/1.1\r\nHost: "):
+            with self.assertRaises(HttpError):
+                parse_head(head, lim)
+        self.assertEqual(parse_head(b"GET / HTTP/1.1\r\nHost: x\r\nX-A: 1", lim)[3]["x-a"], "1")
+
+    def test_head_limit_holds_when_delimiter_arrives_late(self):
+        from onionlab_app.server import HttpError, Server
+
+        class Conn:
+            def settimeout(self, t):
+                pass
+
+            def recv(self, n):
+                return b""
+        srv = Server.__new__(Server)
+        buf = bytearray(b"A" * 100 + b"\r\n\r\n")
+        with self.assertRaises(HttpError):
+            srv._recv_until(Conn(), buf, b"\r\n\r\n", time.monotonic() + 5, 50)
+
+    def test_content_length_only_ascii_digits(self):
+        from onionlab_app.server import HttpError, Limits, Server
+        srv = Server.__new__(Server)
+        srv.limits = Limits()
+        for raw in ("²", "1e3", "-1", " 5"):
+            with self.assertRaises(HttpError):
+                srv._read_body(None, "POST", {"content-length": raw}, b"")
+
+    def test_per_circuit_concurrency(self):
+        from onionlab_app.server import Limits, Server
+        srv = Server(lambda e, s: [], limits=Limits(max_per_circuit=2))
+        key = ("circuit", 7)
+        self.assertTrue(srv._enter(key))
+        self.assertTrue(srv._enter(key))
+        self.assertFalse(srv._enter(key))
+        self.assertTrue(srv._enter(("circuit", 8)))
+        srv._leave(key)
+        self.assertTrue(srv._enter(key))
+
+    def test_static_index_symlink_and_special_files(self):
+        from onionlab_app.web import StaticFiles
+        with tempfile.TemporaryDirectory() as tmp:
+            root, outside = os.path.join(tmp, "root"), os.path.join(tmp, "secret.txt")
+            os.makedirs(os.path.join(root, "sub"))
+            with open(outside, "w") as fh:
+                fh.write("secret")
+            os.symlink(outside, os.path.join(root, "sub", "index.html"))
+            os.mkfifo(os.path.join(root, "pipe.html"))
+            with open(os.path.join(root, "ok.html"), "w") as fh:
+                fh.write("ok")
+            files = StaticFiles(root)
+            self.assertIsNone(files.resolve("sub/"))
+            self.assertIsNone(files.resolve("pipe.html"))
+            self.assertIsNotNone(files.resolve("ok.html"))
+
+
+
+
+class PngDecoderSafetyTests(unittest.TestCase):
+    def test_hostile_pngs_are_rejected(self):
+        import struct
+        import zlib
+        from onionlab_app.captcha import circle
+        from onionlab_app.config import ConfigError
+
+        def png(ihdr, idat):
+            def chunk(tag, data):
+                return struct.pack(">I", len(data)) + tag + data + struct.pack(
+                    ">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+            return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + \
+                chunk(b"IEND", b"")
+        good_hdr = struct.pack(">IIBBBBB", 10, 10, 8, 2, 0, 0, 0)
+        bomb = zlib.compress(b"\x00" * (50 * 1024 * 1024))       # inflates to 50 MB
+        for data in (png(good_hdr[:5], b""),                       # short IHDR
+                     png(good_hdr, bomb),                          # decompression bomb
+                     png(good_hdr, b"not zlib"),
+                     png(struct.pack(">IIBBBBB", 10, 10, 16, 2, 0, 0, 0), b"")):
+            with self.assertRaises(ConfigError):
+                circle.png_decode(data)
+
+    def test_numeric_options_validated(self):
+        from onionlab_app.captcha.circle import OpenCircleCaptcha
+        from onionlab_app.config import ConfigError
+        with tempfile.TemporaryDirectory() as d:
+            for bad in ({"ttl_seconds": "x"}, {"ttl_seconds": "0"}, {"max_pending": "5"}):
+                with self.assertRaises(ConfigError):
+                    OpenCircleCaptcha(bad, d)
+
+
 if __name__ == "__main__":
     unittest.main()
