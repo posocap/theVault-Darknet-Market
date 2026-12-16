@@ -396,8 +396,8 @@ keeps the address; purge with `--remove-packages` removes tor.
 
 | target | result |
 |---|---|
-| Debian 13, signed offline bundle, all package sources removed, bridges (07bea28a, 2026-12-16) | all 24 checks pass |
-| Fedora 43, signed offline bundle, all package sources removed, bridges (07bea28a, 2026-12-16) | all 24 checks pass |
+| Debian 13, signed offline bundle, all package sources removed, bridges (9b1e4909, 2026-12-16) | all 25 checks pass |
+| Fedora 43, signed offline bundle, all package sources removed, bridges (9b1e4909, 2026-12-16) | all 25 checks pass |
 | Ubuntu 24.04, Alpine 3.22 (OpenRC) | passed at v0.2.0; not re-run for round 3 |
 | Rocky 9 | no result: its systemd 252 cannot boot in a rootless container on the test host (credentials "Protocol error", inotify limits); needs a VM (OQ-3) |
 | Arch | not re-run (OQ-3) |
@@ -409,7 +409,7 @@ refused; outbound rule for the app uid; kernel/crash/log hardening files;
 updates through the separate Tor client with distro timers off; onion
 reachable through a separate Tor client; client authorization (unauthorized
 refused, authorized served); watchdog heals; identity import/export;
-uninstall restores timers and leaves nothing behind. Unit tests: 88.
+uninstall restores timers and leaves nothing behind; installing with `[tor] identity` publishes that address. Unit tests: 92.
 
 Bugs found by these runs and fixed (each would have hit real users):
 container sandbox namespace failures (now probed, §2.10); `socket.makefile`
