@@ -98,7 +98,12 @@ def build(config_path: str | None, site_dir: str, state_dir: str):
     app_cfg = parser["app"]
     captcha_cls = import_object(parser.get("captcha", "provider"), captcha_pkg.BUILTIN)
     auth_cls = import_object(parser.get("auth", "backend"), auth_pkg.BUILTIN)
-    captcha = captcha_cls(_options(parser, "captcha", "provider"), state_dir)
+    captcha_options = _options(parser, "captcha", "provider")
+    image = captcha_options.get("background_image", "").strip()
+    if image and not os.path.isabs(image):
+        # Relative to site/, which install.sh deploys with the app.
+        captcha_options["background_image"] = os.path.join(site_dir, image)
+    captcha = captcha_cls(captcha_options, state_dir)
     auth = auth_cls(_options(parser, "auth", "backend"), state_dir)
     for name in ("challenge", "verify", "routes"):
         if not callable(getattr(captcha, name, None)):
@@ -122,4 +127,7 @@ def build(config_path: str | None, site_dir: str, state_dir: str):
         security_headers=headers,
     )
     factory = import_object(app_cfg.get("site", "demo"), BUILTIN_SITES)
-    return factory(ctx), app_cfg
+    try:
+        return factory(ctx), app_cfg
+    except ValueError as exc:          # a site's own settings check (e.g. [auth] login)
+        raise ConfigError(str(exc)) from exc

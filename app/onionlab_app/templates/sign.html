@@ -1,0 +1,22 @@
+<h1>$heading</h1>
+$error
+<p>Sign this exact text with your key, then paste the whole result below.</p>
+<pre class="challenge">$challenge</pre>
+<details open>
+<summary>How to sign it</summary>
+<p>Save the text above as <code>challenge.txt</code>, then run one of these:</p>
+<p><strong>OpenPGP key (GnuPG):</strong></p>
+<pre>gpg --clearsign challenge.txt</pre>
+<p>and paste the contents of <code>challenge.txt.asc</code>.</p>
+<p><strong>SSH key:</strong></p>
+<pre>ssh-keygen -Y sign -f ~/.ssh/id_ed25519 -n $namespace challenge.txt</pre>
+<p>and paste the contents of <code>challenge.txt.sig</code>.</p>
+</details>
+<form method="post" action="$action">
+<input type="hidden" name="csrf_token" value="$csrf_token">
+<input type="hidden" name="challenge_id" value="$challenge_id">
+<label for="signature">Signature</label>
+<textarea id="signature" name="signature" rows="10" required spellcheck="false"></textarea>
+<button type="submit">Continue</button>
+</form>
+<p class="muted">This text works once and expires in 10 minutes.</p>

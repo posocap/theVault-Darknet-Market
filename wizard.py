@@ -85,11 +85,12 @@ from onionlab_app.auth.sqlite import SQLiteAuth
 
 
 class MyAuth(SQLiteAuth):
-    def register(self, username: str, password: str):
-        # Example policy hook: require a longer password than the default.
-        if len(password) < 14:
+    def register(self, username: str, password: str, public_key=None):
+        # Example policy hook: require a longer password than the default
+        # (key-only accounts, with [auth] login = key or either, have none).
+        if password and len(password) < 14:
             return "Password: at least 14 characters."
-        return super().register(username, password)
+        return super().register(username, password, public_key)
 ''',
     "my_site.py": '''"""Your website. Wired in by: [app] site = my_site:create_app
 
@@ -212,14 +213,18 @@ def interactive() -> int:
                           4: "none"}[captcha])
         if captcha == 3:
             scaffold("my_captcha.py")
+        if captcha == 1:
+            text = captcha_look(text)
         auth = choose("\nUser accounts?", [
-            ("sqlite", "built-in: SQLite database, scrypt passwords, no e-mail"),
+            ("sqlite", "built-in: SQLite database, no e-mail, password and/or key sign-in"),
             ("custom", "your own backend/database (scaffolds site/my_auth.py)"),
             ("none", "no accounts (public pages only)"),
         ])
         text = set_value(text, "auth", "backend", {1: "sqlite", 2: "my_auth:MyAuth", 3: "none"}[auth])
         if auth == 2:
             scaffold("my_auth.py")
+        if auth == 1:
+            text = sign_in_options(text)
 
     print("\nServer hardening (applied by install.sh on the server):")
     text = set_value(text, "host", "firewall", "yes" if yes("  Inbound default-deny firewall?") else "no")
@@ -279,6 +284,122 @@ def interactive() -> int:
           "  copy this whole directory to the server (scp -r / rsync over SSH), then:\n"
           "  sudo ./install.sh")
     return 0
+
+
+# ---------------------------------------------------------------- captcha / sign-in
+
+CAPTCHA_QUESTIONS = (
+    ("task", "What to click: open (the shape with a gap) or closed (the only unbroken one)"),
+    ("shapes", "Shapes, comma-separated, from: circle, ellipse, square, diamond, triangle, "
+               "pentagon, hexagon, octagon, star"),
+    ("colors", "Shape colours: gray or color"),
+    ("shape_colors", "Or exact shape colours, comma-separated (e.g. #1f3a5f,#7a2e2e)"),
+    ("background", "Background: plain, noise, gradient or image"),
+    ("background_colors", "Background colour(s): one, or two for a gradient (e.g. #f2efe6,#dfe7ef)"),
+    ("size", "Picture size in pixels (e.g. 380x250)"),
+    ("stroke", "Outline width in pixels, or a range (e.g. 2-3)"),
+    ("shape_size", "Shape radius in pixels, or a range (e.g. 11-19)"),
+    ("count", "Number of shapes, or a range (e.g. 8-12)"),
+    ("gap", "Size of the gap: small, medium or large"),
+    ("clutter", "Background clutter: low, medium or high"),
+    ("prompt", "Instruction shown above the picture"),
+)
+
+
+def current(text: str, section: str, key: str) -> str:
+    import configparser
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        parser.read_string(text)
+    except configparser.Error:
+        return ""
+    return parser.get(section, key, fallback="").strip()
+
+
+def captcha_look(text: str) -> str:
+    """Ask how the click-the-shape captcha should look."""
+    from onionlab_app.captcha import circle
+    from onionlab_app.config import ConfigError
+    pick = choose("\nCaptcha look?", [
+        ("random", "drawn at random for this installation: no other site looks the same "
+                   "(recommended)"),
+        ("custom", "choose shapes, colours, background picture, sizes... yourself"),
+    ])
+    keys = [k for k, _q in CAPTCHA_QUESTIONS] + ["background_image", "background_opacity"]
+    if pick == 1:
+        for key in keys:
+            text = set_value(text, "captcha", key, "")
+        print("  Every look setting is left to chance (also the HTML, image URL and field names,\n"
+              "  which are always unique to each installation).")
+        return text
+    print("  Press Enter (or type auto) to leave a setting to chance.")
+    while True:
+        values = {}
+        for key, question in CAPTCHA_QUESTIONS:
+            values[key] = ask("  " + question, current(text, "captcha", key) or "auto")
+            if key == "background" and values[key] == "image":
+                values["background_image"] = captcha_picture(text)
+                values["background_opacity"] = ask(
+                    "  How strongly the picture shows, 0.0-1.0",
+                    current(text, "captcha", "background_opacity") or "0.4")
+        options = {k: ("" if v.strip().lower() == "auto" else v.strip()) for k, v in values.items()}
+        probe = dict(options)
+        if probe.get("background_image"):
+            probe["background_image"] = os.path.join(SITE, probe["background_image"])
+        try:
+            with tempfile.TemporaryDirectory() as state:
+                circle.OpenCircleCaptcha(probe, state)
+        except (ConfigError, OSError) as exc:
+            print("  Not usable: %s\n  Let's go through it again." % exc)
+            for key, value in options.items():
+                text = set_value(text, "captcha", key, value)
+            continue
+        for key, value in options.items():
+            text = set_value(text, "captcha", key, value)
+        print("  Saved. Run 'python3 wizard.py preview' to see it.")
+        return text
+
+
+def captcha_picture(text: str) -> str:
+    """Copy a PNG into site/captcha/ (deployed with the site); return its
+    path relative to site/."""
+    from onionlab_app.captcha import circle
+    from onionlab_app.config import ConfigError
+    while True:
+        src = ask("  Background picture (a PNG file on this computer)",
+                  current(text, "captcha", "background_image"))
+        path = os.path.expanduser(src)
+        if not os.path.isabs(path) and os.path.isfile(os.path.join(SITE, path)):
+            return src                                   # already in site/
+        try:
+            with open(path, "rb") as fh:
+                circle.png_decode(fh.read(circle.MAX_IMAGE_BYTES + 1))
+        except (OSError, ConfigError) as exc:
+            print("  Cannot use it: %s" % exc)
+            continue
+        dest_dir = os.path.join(SITE, "captcha")
+        os.makedirs(dest_dir, exist_ok=True)
+        shutil.copyfile(path, os.path.join(dest_dir, "background.png"))
+        print("  Copied to site/captcha/background.png (deployed with your site).")
+        return "captcha/background.png"
+
+
+def sign_in_options(text: str) -> str:
+    login = choose("\nHow do people sign in?", [
+        ("password", "username + password"),
+        ("key", "username + their OpenPGP or SSH key (they sign a short text; no password)"),
+        ("both", "password AND key (two factors)"),
+        ("either", "each person chooses: password, key, or both"),
+    ], {"password": 1, "key": 2, "both": 3, "either": 4}.get(
+        current(text, "auth", "login"), 1))
+    text = set_value(text, "auth", "login", ("password", "key", "both", "either")[login - 1])
+    names = choose("\nUsernames?", [
+        ("custom", "people choose their own"),
+        ("suggested", "a random one (two words + a number) is filled in; they may change it"),
+        ("assigned", "a random one is given and must be used"),
+    ], {"custom": 1, "suggested": 2, "assigned": 3}.get(current(text, "auth", "usernames"), 1))
+    text = set_value(text, "auth", "usernames", ("custom", "suggested", "assigned")[names - 1])
+    return text
 
 
 # ---------------------------------------------------------------- check / preview
@@ -351,8 +472,11 @@ def check() -> int:
         except (ConfigError, OSError, ValueError) as exc:
             print("check FAILED: %s" % exc)
             return 1
-    print("check OK: site=%s, captcha=%s, auth=%s" % (
-        cfg.get("site"), cfg.parser.get("captcha", "provider"), cfg.parser.get("auth", "backend")))
+    parser = cfg.parser
+    print("check OK: site=%s, captcha=%s, auth=%s, sign-in=%s, usernames=%s" % (
+        cfg.get("site"), parser.get("captcha", "provider"), parser.get("auth", "backend"),
+        parser.get("auth", "login", fallback="password") or "password",
+        parser.get("auth", "usernames", fallback="custom") or "custom"))
     return 0
 
 

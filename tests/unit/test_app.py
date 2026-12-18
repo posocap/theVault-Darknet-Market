@@ -9,7 +9,10 @@ import sys
 import tempfile
 import threading
 import time
+import shutil
+import subprocess
 import unittest
+import urllib.parse
 import zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -320,7 +323,9 @@ class AuthTests(unittest.TestCase):
 
 # ======================================================================= demo site flow
 
-class DemoFlowTests(unittest.TestCase):
+class DemoClient(unittest.TestCase):
+    """Drives the demo app in-process (helpers only, no tests)."""
+
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         self.app, _cfg = build(None, os.path.join(self.dir.name, "site"), self.dir.name)
@@ -330,7 +335,7 @@ class DemoFlowTests(unittest.TestCase):
         self.dir.cleanup()
 
     def call(self, method, path, form=None):
-        body = "&".join("%s=%s" % (k, v) for k, v in (form or {}).items()).encode()
+        body = urllib.parse.urlencode(form or {}).encode()
         environ = {"REQUEST_METHOD": method, "PATH_INFO": path, "QUERY_STRING": "",
                    "HTTP_COOKIE": "; ".join("%s=%s" % kv for kv in self.cookies.items()),
                    "CONTENT_TYPE": "application/x-www-form-urlencoded",
@@ -377,6 +382,8 @@ class DemoFlowTests(unittest.TestCase):
                 return owner
         raise AssertionError("captcha route missing")
 
+
+class DemoFlowTests(DemoClient):
     def test_full_flow(self):
         status, headers, page = self.call("GET", "/")
         self.assertEqual(status, 200)
@@ -417,13 +424,261 @@ class DemoFlowTests(unittest.TestCase):
         self.wrong_answer(fields)
         status, _h, page = self.call("POST", "/register", fields)
         self.assertEqual(status, 400)
-        self.assertIn("did not match", page)
+        self.assertIn('class="error"', page)
 
     def test_404_and_405(self):
         self.assertEqual(self.call("GET", "/nope")[0], 404)
         self.assertEqual(self.call("POST", "/")[0], 405)
 
 
+
+
+class SignInModeTests(DemoClient):
+    """[auth] login = password | key | both | either, usernames = custom |
+    suggested | assigned, with real ssh-keygen / gpg signatures."""
+
+    LOGIN, NAMES = "key", "custom"
+
+    def setUp(self):
+        if not shutil.which("ssh-keygen"):
+            self.skipTest("ssh-keygen not installed")
+        self.dir = tempfile.TemporaryDirectory()
+        cfg = os.path.join(self.dir.name, "onionlab.ini")
+        write(cfg, "[auth]\nbackend = sqlite\nlogin = %s\nusernames = %s\n"
+              % (self.LOGIN, self.NAMES))
+        self.app, _cfg = build(cfg, os.path.join(self.dir.name, "site"), self.dir.name)
+        self.cookies = {}
+        self.key = os.path.join(self.dir.name, "id")
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", self.key],
+                       check=True)
+        with open(self.key + ".pub") as fh:
+            self.pub = fh.read().strip()
+
+    def sign(self, page, key=None):
+        text = web.html.unescape(page.split('<pre class="challenge">')[1].split("</pre>")[0])
+        ns = page.split("-n ")[1].split(" ")[0]
+        path = os.path.join(self.dir.name, "challenge.txt")
+        write(path, text)
+        if os.path.exists(path + ".sig"):
+            os.unlink(path + ".sig")
+        subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-f", key or self.key, "-n", ns, path],
+                       check=True, capture_output=True)
+        with open(path + ".sig") as fh:
+            return fh.read()
+
+    def confirm(self, page, action, signature):
+        token = page.split('name="csrf_token" value="')[1].split('"')[0]
+        cid = page.split('name="challenge_id" value="')[1].split('"')[0]
+        return self.call("POST", action, {"csrf_token": token, "challenge_id": cid,
+                                          "signature": signature})
+
+    def register(self, username="gina", password="", public_key=None):
+        _s, _h, page = self.call("GET", "/register")
+        fields = self.form_fields(page)
+        if 'name="assigned"' in page:
+            fields["assigned"] = web.html.unescape(
+                page.split('name="assigned" value="')[1].split('"')[0])
+        else:
+            fields["username"] = username
+        if password:
+            fields.update(password=password, password_confirm=password)
+        fields["public_key"] = self.pub if public_key is None else public_key
+        return self.call("POST", "/register", fields), page
+
+    def login(self, username="gina", password=""):
+        _s, _h, page = self.call("GET", "/login")
+        fields = self.form_fields(page)
+        fields.update(username=username, password=password)
+        return self.call("POST", "/login", fields)
+
+    def logout(self):
+        _s, _h, page = self.call("GET", "/")
+        token = page.split('name="csrf_token" value="')[1].split('"')[0]
+        self.call("POST", "/logout", {"csrf_token": token})
+
+    def test_key_register_and_login(self):
+        (status, _h, page), _form = self.register()
+        self.assertEqual(status, 200)
+        self.assertIn("ssh-keygen -Y sign", page)
+        status, headers, _ = self.confirm(page, "/register/confirm", "garbage")
+        self.assertEqual(status, 400)
+        status, headers, _ = self.confirm(page, "/register/confirm", self.sign(page))
+        self.assertEqual((status, headers.get("Location")), (303, "/account"))
+        self.assertIn("SHA256:", self.call("GET", "/account")[2])
+        self.logout()
+        status, _h, page = self.login()
+        self.assertEqual(status, 200)
+        signature = self.sign(page)
+        status, headers, _ = self.confirm(page, "/login/confirm", signature)
+        self.assertEqual((status, headers.get("Location")), (303, "/account"))
+        self.logout()
+        # A challenge is single-use: replaying the same signature fails.
+        self.assertEqual(self.confirm(page, "/login/confirm", signature)[0], 400)
+        # Another key cannot sign in, and unknown names get a challenge too.
+        other = os.path.join(self.dir.name, "other")
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", other], check=True)
+        status, _h, page = self.login()
+        self.assertEqual(self.confirm(page, "/login/confirm", self.sign(page, other))[0], 400)
+        status, _h, page = self.login("nobody")
+        self.assertEqual(status, 200)
+        self.assertEqual(self.confirm(page, "/login/confirm", self.sign(page))[0], 400)
+
+    def test_key_mode_needs_valid_key(self):
+        (status, _h, page), _form = self.register("x")          # checked before signing
+        self.assertEqual(status, 400)
+        self.assertIn("Username:", page)
+        (status, _h, page), _form = self.register(public_key="not a key")
+        self.assertEqual(status, 400)
+        (status, _h, page), _form = self.register(
+            public_key="-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n")
+        self.assertIn("PRIVATE", page)
+
+
+class BothModeTests(SignInModeTests):
+    LOGIN = "both"
+
+    def test_key_register_and_login(self):
+        (status, _h, page), _form = self.register(password="a strong passphrase")
+        status, headers, _ = self.confirm(page, "/register/confirm", self.sign(page))
+        self.assertEqual(status, 303)
+        self.logout()
+        self.assertEqual(self.login(password="wrong password!!")[0], 400)
+        status, _h, page = self.login(password="a strong passphrase")
+        self.assertIn('class="challenge"', page)
+        status, headers, _ = self.confirm(page, "/login/confirm", self.sign(page))
+        self.assertEqual((status, headers.get("Location")), (303, "/account"))
+
+
+class EitherModeTests(SignInModeTests):
+    LOGIN, NAMES = "either", "suggested"
+
+    def test_key_register_and_login(self):
+        _s, _h, page = self.call("GET", "/register")
+        suggested = page.split('id="username" name="username" value="')[1].split('"')[0]
+        self.assertRegex(suggested, r"^[a-z]+[0-9]{4}$")
+        # Password-only account.
+        (status, headers, _), _f = self.register("pw_user", "a strong passphrase", "")
+        self.assertEqual(status, 303)
+        self.logout()
+        self.assertEqual(self.login("pw_user", "a strong passphrase")[0], 303)
+        self.logout()
+        # Key-only account: the password field stays empty at sign-in.
+        (status, _h, page), _f = self.register("key_user", "", None)
+        self.assertEqual(self.confirm(page, "/register/confirm", self.sign(page))[0], 303)
+        self.logout()
+        status, _h, page = self.login("key_user", "")
+        self.assertEqual(self.confirm(page, "/login/confirm", self.sign(page))[0], 303)
+        self.logout()
+        # Neither: refused.
+        (status, _h, page), _f = self.register("empty_user", "", "")
+        self.assertEqual(status, 400)
+        # The key-only account has no password to guess.
+        self.assertEqual(self.login("key_user", "anything at all")[0], 400)
+
+
+class AssignedNameTests(SignInModeTests):
+    LOGIN, NAMES = "password", "assigned"
+
+    def test_key_register_and_login(self):
+        (status, headers, _), page = self.register(password="a strong passphrase", public_key="")
+        self.assertEqual(status, 303)
+        name = page.split('<p class="assigned"><strong>')[1].split("<")[0]
+        self.assertRegex(name, r"^[a-z]+[0-9]{4}$")
+        self.assertIn("Hello, %s." % name, self.call("GET", "/account")[2])
+        # A forged or edited assignment is refused.
+        _s, _h, page = self.call("GET", "/register")
+        fields = self.form_fields(page)
+        fields.update(assigned="mallory|9999999999|00", username="mallory",
+                      password="a strong passphrase", password_confirm="a strong passphrase")
+        self.assertEqual(self.call("POST", "/register", fields)[0], 400)
+
+    def test_key_mode_needs_valid_key(self):
+        pass
+
+
+class KeyVerifierTests(unittest.TestCase):
+    """OpenPGP keys and signatures made by GnuPG itself."""
+
+    def setUp(self):
+        if not shutil.which("gpg"):
+            self.skipTest("gpg not installed")
+        self.dir = tempfile.TemporaryDirectory()
+        self.env = dict(os.environ, GNUPGHOME=os.path.join(self.dir.name, "g"))
+        os.mkdir(self.env["GNUPGHOME"], 0o700)
+
+    def tearDown(self):
+        subprocess.run(["gpgconf", "--kill", "all"], env=self.env, capture_output=True)
+        self.dir.cleanup()
+
+    def gpg(self, *args, data=None):
+        return subprocess.run(["gpg", "--batch", "--quiet", "--yes", "--passphrase", "",
+                               "--pinentry-mode", "loopback"] + list(args), env=self.env,
+                              input=data, capture_output=True, check=True).stdout
+
+    def test_default_and_rsa_keys(self):
+        from onionlab_app.auth import keys
+        msg = "Example sign-in\nuser: alice\ncode: xyz\n"
+        # GnuPG's default: Ed25519 primary + Curve25519 encryption subkey.
+        self.gpg("--quick-gen-key", "a <a@x>", "default", "default", "never")
+        self.gpg("--quick-gen-key", "r <r@x>", "rsa3072", "sign", "never")
+        for uid in ("a@x", "r@x"):
+            key = keys.parse_public_key(self.gpg("--armor", "--export", uid).decode())
+            clear = self.gpg("-u", uid, "--clearsign", data=msg.encode()).decode()
+            detached = self.gpg("-u", uid, "--armor", "--detach-sign", data=msg.encode()).decode()
+            self.assertTrue(keys.verify(key, clear, msg, ""))
+            self.assertTrue(keys.verify(key, detached, msg, ""))
+            self.assertFalse(keys.verify(key, clear, msg.replace("alice", "bob"), ""))
+            self.assertFalse(keys.verify(key, clear.replace("alice", "bob"), msg, ""))
+        a = keys.parse_public_key(self.gpg("--armor", "--export", "a@x").decode())
+        r_sig = self.gpg("-u", "r@x", "--clearsign", data=msg.encode()).decode()
+        self.assertFalse(keys.verify(a, r_sig, msg, ""))
+        fpr = self.gpg("--with-colons", "--fingerprint", "a@x").decode()
+        primary = [l for l in fpr.splitlines() if l.startswith("fpr:")][0].split(":")[9]
+        self.assertEqual(a.fingerprint.replace(" ", ""), primary)
+        with self.assertRaises(keys.KeyError_):
+            keys.parse_public_key(self.gpg("--armor", "--export-secret-keys", "a@x").decode())
+
+    def test_rfc8032_vector(self):
+        from onionlab_app.auth import keys
+        pk = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+        sig = bytes.fromhex("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+                            "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
+        self.assertTrue(keys.ed25519_verify(pk, b"", sig))
+        self.assertFalse(keys.ed25519_verify(pk, b"x", sig))
+
+
+class CaptchaVarietyTests(unittest.TestCase):
+    """No two installations share markup or look; the closed task works."""
+
+    def test_installations_differ(self):
+        from onionlab_app.captcha import circle
+        seen_markup, seen_look = set(), set()
+        for _ in range(12):
+            with tempfile.TemporaryDirectory() as d:
+                c = circle.OpenCircleCaptcha({}, d)
+                html = str(c.challenge())
+                skeleton = __import__("re").sub(r'"[^"]*"|>[^<]*<', "", html)
+                seen_markup.add((skeleton, c.style.image_suffix))
+                st = c.style
+                seen_look.add((tuple(st.shapes), st.task, st.width, st.stroke, st.shape_size,
+                               st.png_filter))
+        self.assertGreater(len(seen_markup), 3)
+        self.assertGreater(len(seen_look), 10)
+
+    def test_closed_task_target_is_whole(self):
+        from onionlab_app.captcha import circle
+        with tempfile.TemporaryDirectory() as d:
+            c = circle.OpenCircleCaptcha({"task": "closed", "shapes": "star,ellipse,octagon",
+                                          "shape_colors": "#204060,#602040",
+                                          "background_colors": "#f0f0e0,#e0e8f0",
+                                          "background": "gradient", "stroke": "3",
+                                          "shape_size": "14-18", "count": "6-8",
+                                          "gap": "large"}, d)
+            self.assertEqual(c.style.task, "closed")
+            self.assertNotIn("gap)", c.style.prompt)
+            png, target = circle.render(random.Random(3), c.style)
+            self.assertEqual(target, circle.layout(random.Random(3), c.style)[0][:3])
+            self.assertEqual(circle.png_decode(png)[:2], (c.style.width, c.style.height))
 
 
 class NoIdentifyingStringsTests(DemoFlowTests):
@@ -519,7 +774,9 @@ class OpenCircleCaptchaTests(unittest.TestCase):
         self.assertEqual((w, h), (300, 200))
         self.assertIn("Click it", str(c.challenge()))
         from onionlab_app.config import ConfigError
-        for bad in ({"shapes": "star"}, {"colors": "neon"}, {"size": "10x10"},
+        for bad in ({"shapes": "blob"}, {"colors": "neon"}, {"task": "x"}, {"stroke": "0-9"},
+                    {"shape_colors": "red"}, {"gap": "huge"},
+                    {"count": "30", "shape_size": "40", "size": "200x140"}, {"size": "10x10"},
                     {"background_opacity": "2"}, {"background": "image"}):
             with self.assertRaises(ConfigError):
                 circle.OpenCircleCaptcha(bad, self.dir.name)

@@ -1,21 +1,33 @@
-"""Open-shape captcha: click the one shape that has a gap in its outline.
+"""Open-shape captcha: click the one shape that differs (by default the one
+whose outline has a gap; with ``task = closed``, the only unbroken one).
 
 No JavaScript. The picture is an ``<input type="image">`` button, so the
 browser itself submits the click position; it works in Tor Browser at the
 "Safest" security level. Clicking the picture submits the form, so visitors
 fill the other fields first.
 
-No shared fingerprint: every installation gets its own look (shapes,
-colours, background, size, clutter) and its own URL path and form field
-names, derived from a random secret created at first start (see
-``install_secret``). Any of it can be set explicitly in ``[captcha]``:
+No shared fingerprint: every installation gets its own look AND its own
+markup, derived from a random secret created at first start (see
+``install_secret``): shapes, colours, background, picture size, stroke,
+shape size and count, gap size, clutter, the task, the prompt, the URL
+path, the form field names, the HTML elements and their order, the image
+URL form and the PNG encoding. Any look option can be fixed in
+``[captcha]`` (empty or "auto" = drawn for this installation):
 
-    shapes             = circle,square,triangle,hexagon   (any subset)
+    shapes             = circle,ellipse,square,diamond,triangle,pentagon,
+                         hexagon,octagon,star   (any subset of 1 or more)
+    task               = open | closed
     colors             = gray | color
+    shape_colors       = #1f3a5f,#7a2e2e,...    (overrides colors)
     background         = plain | noise | gradient | image
-    background_image   = /path/to/picture.png              (for "image")
+    background_colors  = #f2efe6 or #f2efe6,#dfe7ef   (one, or two for a gradient)
+    background_image   = captcha/bg.png   (PNG; relative = inside site/)
     background_opacity = 0.0 .. 1.0
     size               = 360x240
+    stroke             = 2-3           (outline width in pixels, 1-6)
+    shape_size         = 11-19         (shape radius in pixels, 6-40)
+    count              = 8-12          (number of shapes, 3-30; default from clutter)
+    gap                = small | medium | large
     clutter            = low | medium | high
     prompt             = text shown above the picture
     ttl_seconds, max_pending
@@ -38,6 +50,7 @@ import hashlib
 import hmac
 import math
 import random
+import re
 import secrets
 import struct
 import threading
@@ -47,11 +60,15 @@ import zlib
 from . import install_secret, token
 from ..web import Markup, Response, escape, text_response
 
-SHAPES = ("circle", "square", "triangle", "hexagon")
-SIZES = ((320, 220), (340, 230), (360, 240), (380, 250), (400, 260), (420, 280))
+SHAPES = ("circle", "ellipse", "square", "diamond", "triangle", "pentagon", "hexagon",
+          "octagon", "star")
+SIZES = ((300, 200), (320, 220), (340, 230), (360, 240), (380, 250), (400, 260), (420, 280),
+         (440, 290), (460, 300))
 CLUTTER = {"low": (6, 8, 2, 3, 500), "medium": (9, 12, 3, 5, 900), "high": (12, 15, 5, 8, 1500)}
-SLACK = 5   # pixels of tolerance around the open shape
+GAPS = {"small": (0.11, 0.16), "medium": (0.15, 0.24), "large": (0.23, 0.32)}
+SLACK = 5   # pixels of tolerance around the target shape
 MAX_IMAGE_BYTES = 8 << 20
+HEX_RE = re.compile(r"^#?([0-9a-fA-F]{6})$")
 
 
 from ..config import ConfigError  # noqa: E402  (config is loaded before plugins)
@@ -59,9 +76,22 @@ from ..config import ConfigError  # noqa: E402  (config is loaded before plugins
 
 # ----------------------------------------------------------------- PNG in/out
 
-def png_encode(width: int, height: int, rgb: bytearray) -> bytes:
+def png_encode(width: int, height: int, rgb: bytearray, filter_type: int = 0,
+               level: int = 6) -> bytes:
+    """8-bit RGB PNG. ``filter_type`` (0 none, 1 sub, 2 up) and ``level``
+    vary per installation so the files carry no common encoder signature."""
     stride = width * 3
-    raw = b"".join(b"\x00" + bytes(rgb[y * stride:(y + 1) * stride]) for y in range(height))
+    rows, prev = [], bytes(stride)
+    for y in range(height):
+        line = bytes(rgb[y * stride:(y + 1) * stride])
+        if filter_type == 1:
+            out = line[:3] + bytes((line[i] - line[i - 3]) & 255 for i in range(3, stride))
+        elif filter_type == 2:
+            out = bytes((a - b) & 255 for a, b in zip(line, prev))
+        else:
+            out = line
+        rows.append(bytes((filter_type,)) + out)
+        prev = line
 
     def chunk(tag: bytes, data: bytes) -> bytes:
         return (struct.pack(">I", len(data)) + tag + data
@@ -69,7 +99,7 @@ def png_encode(width: int, height: int, rgb: bytearray) -> bytes:
 
     return (b"\x89PNG\r\n\x1a\n"
             + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
-            + chunk(b"IDAT", zlib.compress(raw, 6))
+            + chunk(b"IDAT", zlib.compress(b"".join(rows), level))
             + chunk(b"IEND", b""))
 
 
@@ -141,7 +171,30 @@ def png_decode(data: bytes) -> tuple:
     return width, height, out
 
 
+
 # ---------------------------------------------------------------------- style
+
+def _range(value: str, name: str, lo: int, hi: int):
+    try:
+        parts = [int(v) for v in value.replace(" ", "").split("-")]
+    except ValueError:
+        raise ConfigError("captcha %s must be a number or a range like %d-%d" % (name, lo, hi))
+    if len(parts) == 1:
+        parts *= 2
+    if len(parts) != 2 or not lo <= parts[0] <= parts[1] <= hi:
+        raise ConfigError("captcha %s must be within %d-%d (a number or a range)" % (name, lo, hi))
+    return tuple(parts)
+
+
+def _hex_colors(value: str, name: str) -> list:
+    colors = []
+    for item in [v.strip() for v in value.split(",") if v.strip()]:
+        m = HEX_RE.match(item)
+        if not m:
+            raise ConfigError("captcha %s: %r is not a colour like #2a4d6e" % (name, item))
+        colors.append(tuple(int(m.group(1)[i:i + 2], 16) for i in (0, 2, 4)))
+    return colors
+
 
 class Style:
     """The installation's look: explicit [captcha] options, otherwise drawn
@@ -155,27 +208,48 @@ class Style:
             value = str(options.get(name, "")).strip()
             return "" if value.lower() == "auto" else value
 
+        # Every draw below happens whether or not the option is set, so fixing
+        # one option never changes the others this installation drew.
+        drawn_shapes = rng.sample(SHAPES, rng.randint(1, 4))
         shapes = [s.strip() for s in opt("shapes").split(",") if s.strip()]
-        if shapes:
-            bad = [s for s in shapes if s not in SHAPES]
-            if bad:
-                raise ConfigError("unknown captcha shapes: %s (choose from %s)"
-                                  % (", ".join(bad), ", ".join(SHAPES)))
-        else:
-            shapes = rng.sample(SHAPES, rng.randint(1, len(SHAPES)))
-        self.shapes = shapes
-        self.colors = opt("colors") or rng.choice(("gray", "color"))
+        bad = [s for s in shapes if s not in SHAPES]
+        if bad:
+            raise ConfigError("unknown captcha shapes: %s (choose from %s)"
+                              % (", ".join(bad), ", ".join(SHAPES)))
+        self.shapes = shapes or drawn_shapes
+
+        drawn = rng.choice(("open", "open", "closed"))
+        self.task = opt("task") or drawn
+        if self.task not in ("open", "closed"):
+            raise ConfigError("captcha task must be open or closed")
+
+        drawn = rng.choice(("gray", "color"))
+        self.colors = opt("colors") or drawn
         if self.colors not in ("gray", "color"):
             raise ConfigError("captcha colors must be gray or color")
-        self.background = opt("background") or rng.choice(("plain", "noise", "gradient"))
+        self.shape_colors = _hex_colors(opt("shape_colors"), "shape_colors")
+
+        drawn = rng.choice(("plain", "noise", "gradient"))
+        self.background = opt("background") or drawn
         if self.background not in ("plain", "noise", "gradient", "image"):
             raise ConfigError("captcha background must be plain, noise, gradient or image")
+        self.base = tuple(rng.randrange(215, 250) for _ in range(3))
+        self.base2 = tuple(rng.randrange(190, 245) for _ in range(3))
+        bg = _hex_colors(opt("background_colors"), "background_colors")
+        if len(bg) > 2:
+            raise ConfigError("captcha background_colors takes one or two colours")
+        if bg:
+            self.base, self.base2 = bg[0], bg[-1]
+
+        drawn = round(rng.uniform(0.25, 0.6), 2)
         try:
-            self.opacity = float(opt("background_opacity") or round(rng.uniform(0.25, 0.6), 2))
+            self.opacity = float(opt("background_opacity") or drawn)
         except ValueError:
             raise ConfigError("captcha background_opacity must be a number from 0 to 1")
         if not 0.0 <= self.opacity <= 1.0:
             raise ConfigError("captcha background_opacity must be from 0 to 1")
+
+        drawn = rng.choice(SIZES)
         size = opt("size")
         if size:
             try:
@@ -186,71 +260,141 @@ class Style:
                 raise ConfigError("captcha size must be between 200x140 and 800x600")
             self.width, self.height = w, h
         else:
-            self.width, self.height = rng.choice(SIZES)
-        self.clutter = opt("clutter") or rng.choice(("low", "medium", "high"))
+            self.width, self.height = drawn
+
+        drawn = rng.choice(("low", "medium", "high"))
+        self.clutter = opt("clutter") or drawn
         if self.clutter not in CLUTTER:
             raise ConfigError("captcha clutter must be low, medium or high")
-        self.base = tuple(rng.randrange(215, 250) for _ in range(3))
-        self.base2 = tuple(rng.randrange(190, 245) for _ in range(3))
+
+        lo = rng.choice((1, 2, 2, 3))
+        drawn = (lo, lo + rng.choice((0, 1, 1, 2)))
+        self.stroke = _range(opt("stroke"), "stroke", 1, 6) if opt("stroke") else drawn
+        lo = rng.randint(9, 15)
+        drawn = (lo, lo + rng.randint(4, 9))
+        self.shape_size = (_range(opt("shape_size"), "shape_size", 6, 40)
+                           if opt("shape_size") else drawn)
+        c_lo, c_hi = CLUTTER[self.clutter][:2]
+        self.count = _range(opt("count"), "count", 3, 30) if opt("count") else (c_lo, c_hi)
+        drawn = rng.choice(tuple(GAPS))
+        gap = opt("gap") or drawn
+        if gap not in GAPS:
+            raise ConfigError("captcha gap must be small, medium or large")
+        self.gap = GAPS[gap]
         self.hues = [rng.random() for _ in range(5)]
+
         self.image = None
         if self.background == "image":
-            path = opt("background_image")
-            if not path:
-                raise ConfigError("captcha background = image needs background_image")
+            self.image = self._load_image(opt("background_image"))
+
+        if self.task == "open":
+            choices = ("Fill in the form, then click the shape that is open (has a gap) to submit.",
+                       "Complete the form, then click the open shape (the one with a gap).",
+                       "When you are done, click the shape whose outline is broken.",
+                       "Click the only shape with a gap in its line to continue.",
+                       "To submit, click the figure that is not closed.")
+        else:
+            choices = ("Fill in the form, then click the only closed shape to submit.",
+                       "Complete the form, then click the shape whose outline has no gap.",
+                       "When you are done, click the one figure that is complete.",
+                       "Every shape but one is broken: click the unbroken one to continue.",
+                       "To submit, click the shape with a closed outline.")
+        drawn = rng.choice(choices)
+        self.prompt = opt("prompt") or drawn
+
+        # Encoding and markup: drawn only, never configured (nothing to tune).
+        self.png_filter = rng.choice((0, 1, 2))
+        self.png_level = rng.randint(3, 9)
+        self.wrapper = rng.choice(("div", "fieldset", "section", "div"))
+        self.prompt_tag = rng.choice(("legend", "p") if self.wrapper == "fieldset"
+                                     else ("p", "label", "span", "div", "strong"))
+        self.prompt_first = rng.random() < 0.8 or self.prompt_tag == "legend"
+        self.hidden_first = rng.random() < 0.5
+        self.image_suffix = rng.choice((".png", "", ".png"))
+        self.id_bytes = rng.randint(12, 24)
+
+        for seed in range(5):           # the picture must hold the shapes
+            if len(layout(random.Random(seed), self)) < max(3, self.count[0] // 2 + 1):
+                raise ConfigError("captcha: %d shapes of radius up to %d do not fit in %dx%d; "
+                                  "use fewer or smaller shapes, or a larger size"
+                                  % (self.count[1], self.shape_size[1], self.width, self.height))
+
+    def _load_image(self, path: str) -> bytearray:
+        if not path:
+            raise ConfigError("captcha background = image needs background_image")
+        try:
             with open(path, "rb") as fh:
                 data = fh.read(MAX_IMAGE_BYTES + 1)
-            if len(data) > MAX_IMAGE_BYTES:
-                raise ConfigError("background_image is larger than 8 MB")
-            iw, ih, pixels = png_decode(data)
-            scaled = bytearray(self.width * self.height * 3)
-            for y in range(self.height):
-                sy = y * ih // self.height
-                for x in range(self.width):
-                    s = (sy * iw + x * iw // self.width) * 3
-                    o = (y * self.width + x) * 3
-                    scaled[o:o + 3] = pixels[s:s + 3]
-            self.image = scaled
-        self.prompt = opt("prompt") or rng.choice((
-            "Fill in the form, then click the shape that is open (has a gap) to submit.",
-            "Complete the form, then click the open shape (the one with a gap).",
-            "When you are done, click the shape whose outline is broken.",
-        ))
+        except OSError as exc:
+            raise ConfigError("captcha background_image: %s" % exc.strerror)
+        if len(data) > MAX_IMAGE_BYTES:
+            raise ConfigError("background_image is larger than 8 MB")
+        iw, ih, pixels = png_decode(data)
+        scaled = bytearray(self.width * self.height * 3)
+        for y in range(self.height):
+            sy = y * ih // self.height
+            for x in range(self.width):
+                s = (sy * iw + x * iw // self.width) * 3
+                o = (y * self.width + x) * 3
+                scaled[o:o + 3] = pixels[s:s + 3]
+        return scaled
 
 
 # ------------------------------------------------------------------ drawing
 
 def layout(rng: random.Random, style: Style) -> list:
-    """Non-overlapping shapes [(cx, cy, r, kind, rotation)]; index 0 is open."""
-    lo, hi, _arcs, _lines, _speckle = CLUTTER[style.clutter]
-    want = rng.randint(lo, hi)
+    """Non-overlapping shapes [(cx, cy, r, kind, rotation)]; index 0 is the
+    one to click."""
+    want = rng.randint(*style.count)
+    r_lo, r_hi = style.shape_size
+    pad = style.stroke[1] + 2
     shapes = []
     for _ in range(4000):
         if len(shapes) == want:
             break
-        r = rng.randint(11, 19)
-        cx = rng.randint(r + 4, style.width - r - 5)
-        cy = rng.randint(r + 4, style.height - r - 5)
+        r = rng.randint(r_lo, r_hi)
+        if 2 * (r + pad) >= min(style.width, style.height):
+            continue
+        cx = rng.randint(r + pad, style.width - r - pad - 1)
+        cy = rng.randint(r + pad, style.height - r - pad - 1)
         if all(math.hypot(cx - x, cy - y) > r + q + 8 for x, y, q, _k, _r in shapes):
             shapes.append((cx, cy, r, rng.choice(style.shapes), rng.uniform(0, math.tau)))
     return shapes
 
 
+_POLYGONS = {"square": 4, "diamond": 4, "triangle": 3, "pentagon": 5, "hexagon": 6,
+             "octagon": 8}
+
+
 def _outline(kind: str, cx: float, cy: float, r: float, rot: float, t: float) -> tuple:
     """Point at fraction t (0..1) along the shape's outline."""
-    if kind == "circle":
-        a = rot + t * math.tau
-        return cx + r * math.cos(a), cy + r * math.sin(a)
-    sides = {"square": 4, "triangle": 3, "hexagon": 6}[kind]
-    edge, f = divmod(t * sides, 1.0)
-    a1 = rot + edge * math.tau / sides
-    a2 = rot + (edge + 1) * math.tau / sides
-    x1, y1 = cx + r * math.cos(a1), cy + r * math.sin(a1)
-    x2, y2 = cx + r * math.cos(a2), cy + r * math.sin(a2)
+    if kind in ("circle", "ellipse"):
+        a = t * math.tau
+        rx, ry = (r, r) if kind == "circle" else (r, r * 0.62)
+        x, y = rx * math.cos(a), ry * math.sin(a)
+        return (cx + x * math.cos(rot) - y * math.sin(rot),
+                cy + x * math.sin(rot) + y * math.cos(rot))
+    if kind == "star":
+        points = [(r if i % 2 == 0 else r * 0.45, rot + i * math.tau / 10) for i in range(10)]
+    else:
+        sides = _POLYGONS[kind]
+        if kind == "diamond":
+            points = [(r if i % 2 == 0 else r * 0.65, rot + i * math.tau / 4) for i in range(4)]
+        else:
+            points = [(r, rot + i * math.tau / sides) for i in range(sides)]
+    edge, f = divmod(t * len(points), 1.0)
+    (r1, a1), (r2, a2) = points[int(edge)], points[(int(edge) + 1) % len(points)]
+    x1, y1 = cx + r1 * math.cos(a1), cy + r1 * math.sin(a1)
+    x2, y2 = cx + r2 * math.cos(a2), cy + r2 * math.sin(a2)
     return x1 + (x2 - x1) * f, y1 + (y2 - y1) * f
 
 
 def _color(rng: random.Random, style: Style, dark: bool = True) -> tuple:
+    if style.shape_colors:
+        base = rng.choice(style.shape_colors)
+        if dark:
+            return base
+        return tuple((c + 255) // 2 for c in base)          # lighter, for clutter
     if style.colors == "gray":
         v = rng.randrange(15, 95) if dark else rng.randrange(60, 160)
         return (v, v, v)
@@ -264,7 +408,7 @@ def _color(rng: random.Random, style: Style, dark: bool = True) -> tuple:
 
 
 def render(rng: random.Random, style: Style) -> tuple:
-    """(png_bytes, (cx, cy, r) of the open shape). The layout is drawn from
+    """(png_bytes, (cx, cy, r) of the target shape). The layout is drawn from
     the generator first, so it matches layout() for the same seed."""
     shapes = layout(rng, style)
     w, h = style.width, style.height
@@ -302,10 +446,11 @@ def render(rng: random.Random, style: Style) -> tuple:
             plot(*_outline(kind, cx, cy, r, rot, t), col, width)
 
     for index, (cx, cy, r, kind, rot) in enumerate(shapes):
-        width = rng.choice((2, 2, 3))
+        width = rng.randint(*style.stroke)
         col = _color(rng, style)
-        gap = (rng.random(), rng.uniform(0.15, 0.24)) if index == 0 else None
-        outline(kind, cx, cy, r, rot, col, width, gap=gap)
+        broken = (index == 0) == (style.task == "open")
+        gap_at, gap_len = rng.random(), rng.uniform(*style.gap)
+        outline(kind, cx, cy, r, rot, col, width, gap=(gap_at, gap_len) if broken else None)
     _lo, _hi, arcs, lines, speckle = CLUTTER[style.clutter]
     for _ in range(rng.randint(arcs, arcs + 2)):      # loose partial outlines
         outline(rng.choice(style.shapes), rng.randrange(w), rng.randrange(h),
@@ -320,7 +465,7 @@ def render(rng: random.Random, style: Style) -> tuple:
     for _ in range(speckle):                            # speckle noise
         v = rng.randrange(0, 256)
         plot(rng.randrange(w), rng.randrange(h), (v, v, v), 1)
-    return png_encode(w, h, px), shapes[0][:3]
+    return png_encode(w, h, px, style.png_filter, style.png_level), shapes[0][:3]
 
 
 # ----------------------------------------------------------------- provider
@@ -329,10 +474,13 @@ class OpenCircleCaptcha:
     def __init__(self, options: dict, state_dir: str):
         secret = install_secret(state_dir)
         self.style = Style(options, secret)
-        self.route = "/%s/" % token(secret, "open-route")
-        self.id_field = token(secret, "open-id", 6)
-        self.click_field = token(secret, "open-click", 6)
-        self.css_class = token(secret, "open-class", 7)
+        self.route = "/%s/" % token(secret, "open-route", 5 + secret[0] % 6)
+        self.id_field = token(secret, "open-id", 4 + secret[1] % 6)
+        self.click_field = token(secret, "open-click", 4 + secret[2] % 6)
+        self.css_class = token(secret, "open-class", 5 + secret[3] % 6)
+        self.failure_message = ("The shape you clicked was not the right one. Please try again."
+                                if secret[4] % 2 else
+                                "That was not the right shape. Please try again.")
         try:
             self.ttl = int(options.get("ttl_seconds", 600))
             self.max_pending = int(options.get("max_pending", 20000))
@@ -354,22 +502,24 @@ class OpenCircleCaptcha:
             self._pending.popitem(last=False)
 
     def challenge(self) -> Markup:
-        cid = secrets.token_urlsafe(18)
+        st = self.style
+        cid = secrets.token_urlsafe(st.id_bytes)
         seed = secrets.randbits(64)
-        target = layout(random.Random(seed), self.style)[0][:3]
+        target = layout(random.Random(seed), st)[0][:3]
         with self._lock:
             now = time.monotonic()
             self._pending[cid] = (seed, target, now + self.ttl)
             self._purge(now)
         safe_id = escape(cid)
-        return Markup(
-            '<div class="%s">'
-            '<input type="hidden" name="%s" value="%s">'
-            '<p>%s</p>'
-            '<input type="image" name="%s" src="%s%s.png" width="%d" height="%d" alt="%s">'
-            '</div>' % (self.css_class, self.id_field, safe_id, escape(self.style.prompt),
-                        self.click_field, self.route, safe_id, self.style.width,
-                        self.style.height, escape(self.style.prompt)))
+        hidden = '<input type="hidden" name="%s" value="%s">' % (self.id_field, safe_id)
+        prompt = "<%s>%s</%s>" % (st.prompt_tag, escape(st.prompt), st.prompt_tag)
+        image = ('<input type="image" name="%s" src="%s%s%s" width="%d" height="%d" alt="%s">'
+                 % (self.click_field, self.route, safe_id, st.image_suffix, st.width, st.height,
+                    escape(st.prompt)))
+        parts = [prompt, image] if st.prompt_first else [image, prompt]
+        parts.insert(0 if st.hidden_first else len(parts), hidden)
+        return Markup('<%s class="%s">%s</%s>' % (st.wrapper, self.css_class, "".join(parts),
+                                                  st.wrapper))
 
     def verify(self, form: dict) -> bool:
         cid = form.get(self.id_field, "")
@@ -392,13 +542,14 @@ class OpenCircleCaptcha:
 
     def _image(self, req) -> Response:
         name = req.path[len(self.route):]
-        if not name.endswith(".png"):
+        suffix = self.style.image_suffix
+        if suffix and not name.endswith(suffix):
             return text_response("404 Not Found\n", 404)
+        cid = name[:len(name) - len(suffix)] if suffix else name
         with self._lock:
-            entry = self._pending.get(name[:-4])
+            entry = self._pending.get(cid)
         if entry is None or time.monotonic() > entry[2]:
             return text_response("404 Not Found\n", 404)
-        cid = name[:-4]
         with self._lock:
             png = self._rendered.get(cid)
         if png is None:

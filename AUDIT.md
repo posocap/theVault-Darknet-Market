@@ -508,3 +508,14 @@ and reports them in `status` (a VM gets the full sandbox).
 | future-dated freshness | the recorded time is never later than now |
 | remaining PARTIAL notes (accepted) | closure proof uses the distribution's base container image (smaller than cloud images, so a superset is installed on a real server); deb file source is `trusted=yes` after signature + checksum verification; vanity's image digest is trust-on-first-use through Tor; container `--network host` on the operator's machine (to reach local Tor) |
 
+
+## 10. Captcha variety and key sign-in (owner request, 2026-12-17)
+
+| change | security-relevant properties |
+|---|---|
+| captcha look | 9 shapes, open/closed task, colours/palettes, background colours or own PNG, size, stroke, shape size, count, gap, clutter, prompt: each drawn from the install secret unless set; fixing one option never changes the others' draws |
+| captcha markup | wrapper element, prompt element, element order, image URL suffix, id length, route/field/class name lengths, failure text and PNG filter/compression level drawn per install; the answer still lives only in server memory, single use |
+| key sign-in (`[auth] login`) | pure-stdlib verification (`auth/keys.py`): Ed25519 per RFC 8032 (test vector + GnuPG + OpenSSH signatures in the unit tests), RSA PKCS#1 v1.5 with SHA-2 only (2048-8192 bits); OpenPGP v4 keys (EdDSA legacy and RFC 9580 Ed25519, RSA), SSHSIG with a per-install namespace; challenges random, bound to the username, single use, 10 min, bounded store; a challenge is issued for any username (no enumeration); key-only accounts cost a password hash on password attempts (no timing difference); failed signatures count toward the per-username throttle; private keys pasted by mistake are refused |
+| `both` (two factors) | the password is checked first; the challenge carries the password-verified user and the signature must come from that same account |
+| usernames | `suggested`/`assigned`: two words + digits from `secrets`; an assigned name is HMAC-bound to the form (1 h) so it cannot be edited |
+| not done | OpenPGP v6 keys/signatures and key expiry/revocation are not consulted (the registered key is the credential) |

@@ -2,10 +2,8 @@
 $error
 <form method="post" action="/login">
 <input type="hidden" name="csrf_token" value="$csrf_token">
-<label for="username">Username</label>
-<input id="username" name="username" value="$username" required maxlength="32" autocapitalize="none" spellcheck="false" autocomplete="username">
-<label for="password">Password</label>
-<input id="password" name="password" type="password" required maxlength="256" autocomplete="current-password">
+$fields
+<p class="muted">$note</p>
 $captcha
 <button type="submit">Sign in</button>
 </form>

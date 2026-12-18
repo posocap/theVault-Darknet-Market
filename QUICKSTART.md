@@ -39,7 +39,10 @@ python3 wizard.py
 Answer its questions; Enter keeps the suggested answer. It asks about:
 
 - **your site:** the demo, your own static pages, or your own app
-- **the captcha** and **user accounts**
+- **the captcha:** a random look unique to your site (recommended), or
+  choose shapes, colours and your own background picture
+- **user accounts:** sign in with a password, a key (OpenPGP or SSH), both,
+  or either; usernames chosen, suggested, or assigned at random
 - **the onion address:** random, a custom one that starts with a word you
   choose, or a key you already have
 - **the offline bundle:** say yes, and give the system and version from

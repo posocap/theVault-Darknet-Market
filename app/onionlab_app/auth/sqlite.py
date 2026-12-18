@@ -11,6 +11,8 @@ Intentionally simple, but the security-relevant parts are done properly:
     leaked database does not yield usable sessions
   * idle and absolute session expiry
   * no e-mail, no IP addresses, no personal data stored at all
+  * optional public key per account (OpenPGP or SSH) for key sign-in;
+    an account may have a password, a key, or both
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ import threading
 import time
 
 from . import User
+from . import keys as keymod
 
 USERNAME_RE = re.compile(r"^[a-z0-9_]{3,32}$")
 MIN_PASSWORD, MAX_PASSWORD = 10, 256
@@ -39,7 +42,8 @@ CREATE TABLE IF NOT EXISTS users (
     id        INTEGER PRIMARY KEY,
     username  TEXT NOT NULL UNIQUE,
     pw_hash   TEXT NOT NULL,
-    created   INTEGER NOT NULL
+    created   INTEGER NOT NULL,
+    pubkey    TEXT
 );
 CREATE TABLE IF NOT EXISTS sessions (
     token_hash BLOB PRIMARY KEY,
@@ -92,6 +96,9 @@ class SQLiteAuth:
         try:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
+            columns = [r[1] for r in db.execute("PRAGMA table_info(users)")]
+            if "pubkey" not in columns:          # database from an older version
+                db.execute("ALTER TABLE users ADD COLUMN pubkey TEXT")
         finally:
             db.close()
 
@@ -106,26 +113,54 @@ class SQLiteAuth:
     def normalize(username: str) -> str:
         return username.strip().lower()
 
-    def register(self, username: str, password: str):
+    def precheck(self, username: str, password: str, has_key: bool):
+        """Error text if register() would refuse these, else None. Lets the
+        site object before asking for a key signature."""
         username = self.normalize(username)
         if not USERNAME_RE.match(username):
             return "Username: 3-32 characters, lowercase letters, digits or underscore."
-        if not MIN_PASSWORD <= len(password) <= MAX_PASSWORD:
-            return "Password: %d-%d characters." % (MIN_PASSWORD, MAX_PASSWORD)
-        if password.strip().lower() == username:
-            return "Password must not be your username."
+        password = password or ""
+        if password or not has_key:
+            if not MIN_PASSWORD <= len(password) <= MAX_PASSWORD:
+                return "Password: %d-%d characters." % (MIN_PASSWORD, MAX_PASSWORD)
+            if password.strip().lower() == username:
+                return "Password must not be your username."
+        db = self._connect()
+        try:
+            if db.execute("SELECT 1 FROM users WHERE username=?", (username,)).fetchone():
+                return "That username is taken."
+        finally:
+            db.close()
+        return None
+
+    def register(self, username: str, password: str, public_key: str | None = None):
+        """Create an account with a password, a public key, or both
+        (the site decides which its sign-in needs)."""
+        error = self.precheck(username, password, bool(public_key))
+        if error and error != "That username is taken.":
+            return error
+        username = self.normalize(username)
+        password = password or ""
+        key_text = None
+        if public_key:
+            try:
+                key_text = keymod.parse_public_key(public_key).text
+            except keymod.KeyError_ as exc:
+                return str(exc)
         db = self._connect()
         try:
             if db.execute("SELECT COUNT(*) FROM users").fetchone()[0] >= self.max_accounts:
                 return "Registration is closed."
         finally:
             db.close()
-        with self._hash_slots:
-            pw_hash = hash_password(password)
+        pw_hash = ""                       # key-only account: no password at all
+        if password:
+            with self._hash_slots:
+                pw_hash = hash_password(password)
         db = self._connect()
         try:
-            db.execute("INSERT INTO users(username, pw_hash, created) VALUES (?,?,?)",
-                       (username, pw_hash, int(time.time())))
+            db.execute("INSERT INTO users(username, pw_hash, created, pubkey) VALUES (?,?,?,?)",
+                       (username, pw_hash, int(time.time()), key_text))
         except sqlite3.IntegrityError:
             return "That username is taken."
         finally:
@@ -167,8 +202,12 @@ class SQLiteAuth:
                                  (username,)).fetchone()
             finally:
                 db.close()
+        has_password = bool(row and row[2])
+        # Unknown users and key-only accounts cost one hash too (no enumeration).
         with self._hash_slots:
-            ok = verify_password(password[:MAX_PASSWORD], row[2] if row else self._dummy_hash)
+            matched = verify_password(password[:MAX_PASSWORD],
+                                      row[2] if has_password else self._dummy_hash)
+        ok = has_password and matched
         if username:
             self._record(username, bool(row and ok))
         if not (row and ok):
@@ -183,6 +222,40 @@ class SQLiteAuth:
             finally:
                 db.close()
         return User(row[0], row[1])
+
+    # ------------------------------------------------------------ key sign-in
+    def key_for(self, username: str):
+        """(User, public key text) of an account that has a key, else None."""
+        username = self.normalize(username)
+        if not USERNAME_RE.match(username):
+            return None
+        db = self._connect()
+        try:
+            row = db.execute("SELECT id, username, pubkey FROM users WHERE username=?",
+                             (username,)).fetchone()
+        finally:
+            db.close()
+        if row is None or not row[2]:
+            return None
+        return User(row[0], row[1]), row[2]
+
+    def user_key(self, user: User):
+        """The public key text of a signed-in user (or None)."""
+        db = self._connect()
+        try:
+            row = db.execute("SELECT pubkey FROM users WHERE id=?", (user.id,)).fetchone()
+        finally:
+            db.close()
+        return row[0] if row else None
+
+    def throttled(self, username: str) -> bool:
+        username = self.normalize(username)
+        return bool(USERNAME_RE.match(username)) and self._locked(username)
+
+    def record_attempt(self, username: str, success: bool) -> None:
+        username = self.normalize(username)
+        if USERNAME_RE.match(username):
+            self._record(username, success)
 
     # ------------------------------------------------------------ sessions
     @staticmethod

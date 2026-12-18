@@ -32,13 +32,18 @@ Out of the box the server runs a small **demo website**:
 
 - **Home page:** "Hello, world.", with *Sign up* and *Sign in* links.
 - **Sign up:** username, password (at least 10 characters), repeat
-  password, and a **captcha**: click the shape that has a gap in its
-  outline. Each installation gets its own captcha look.
+  password, and a **captcha**: click the shape that differs (the one with a
+  gap, or on some sites the only unbroken one). Each installation gets its
+  own captcha look *and* its own HTML, so nothing ties two sites together.
 - **Sign in:** username, password and the captcha. After signing in you see
   your account page, and you can sign out.
 - **Accounts:** stored in a small database on the server, with
   passwords hashed with scrypt. No e-mail addresses and no IP addresses are
   stored. Repeated wrong passwords slow that account down.
+
+The wizard can switch the demo to **key sign-in** (OpenPGP or SSH key),
+**password + key**, or **either**, and to **random usernames** (see
+"Accounts" in section 4).
 
 Around it, without any setup:
 
@@ -105,14 +110,54 @@ python3 wizard.py preview    # look at the result
 | `none` | no captcha (not recommended) |
 | `my_captcha:MyCaptcha` | your own, in `site/my_captcha.py` (the wizard creates a starter file) |
 
-You can tune the built-in `circle` captcha in `[captcha]`: shapes, colors,
-background (including your own picture and how opaque it is), size and
-clutter. By default every installation picks its own random look.
+The built-in `circle` captcha draws its whole look at random for each
+installation: shapes, colours, background, picture size, outline width,
+shape size and number, gap size, clutter, the task (click the *open* shape
+or the only *closed* one) and the instruction text. Its HTML elements,
+their order, the image URL, the form field names and even the way the PNG
+is compressed are always unique per installation, so a visitor or crawler
+cannot tell that two sites use this software.
+
+To choose the look yourself, run `python3 wizard.py` and pick **custom**
+at "Captcha look?": it asks for each setting (Enter leaves one to chance)
+and copies your own background picture (a PNG) into
+`site/captcha/background.png`, which is deployed with your site. The same
+settings can be typed into `[captcha]` in `config/onionlab.ini`; the
+comments there list every option. `python3 wizard.py preview` shows the
+result.
 
 ### Accounts
 
 `[auth] backend =` `sqlite` (built in), `none` (no accounts), or your own
 (`my_auth:MyAuth`, starter file from the wizard).
+
+With the built-in backend, `[auth] login` chooses how people sign in
+(the wizard asks):
+
+| `login =` | sign-up asks for | sign-in |
+|---|---|---|
+| `password` | a password | username + password |
+| `key` | a public key (OpenPGP or SSH), then a signature to prove it is theirs | username, then they sign a short text with their key |
+| `both` | a password and a key | password, then the signed text (two factors) |
+| `either` | a password, a key, or both | with a password, or leave it empty and sign with the key |
+
+Signing uses tools people already have; the page shows the exact command:
+
+```sh
+gpg --clearsign challenge.txt                           # OpenPGP: paste challenge.txt.asc
+ssh-keygen -Y sign -f ~/.ssh/id_ed25519 -n CODE challenge.txt   # SSH: paste challenge.txt.sig
+```
+
+Accepted keys: OpenPGP Ed25519 (GnuPG's default) or RSA, and SSH ed25519
+or RSA. Only the public key is stored; the text to sign works once and
+expires after 10 minutes, and asking for it never reveals whether a
+username exists.
+
+`[auth] usernames` chooses where usernames come from: `custom` (people pick
+their own), `suggested` (a random one such as `quietotter4821`, two words
+and a number, is filled in and may be changed) or `assigned` (a random one
+is given and must be used; "another" offers a new one). Put your own word
+list in `site/` and name it in `username_words =` to change the words.
 
 How to write your own site, captcha or account system, and the rules your
 code must follow to stay anonymous, are in [site/README.md](site/README.md).
