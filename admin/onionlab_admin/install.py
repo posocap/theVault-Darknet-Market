@@ -83,6 +83,48 @@ def _ensure_web_group(state: dict) -> None:
             run(["addgroup", APP_USER, WEB_GROUP])
 
 
+def _config_key_dir(repo: str, value: str) -> str:
+    """[tor] identity must name a folder INSIDE the repository (it is
+    deleted after installing): never absolute, never the repository itself
+    or anything outside it, no symlinks on the way."""
+    if os.path.isabs(value) or not value.strip(" ./"):
+        raise Fatal("[tor] identity must be a folder inside the repository, such as "
+                    "identity/<address>.onion (got %r); use --identity for a key elsewhere"
+                    % value)
+    root = os.path.realpath(repo)
+    path = os.path.normpath(os.path.join(root, value))
+    if not path.startswith(root + os.sep):
+        raise Fatal("[tor] identity %r points outside the repository" % value)
+    probe = root
+    for part in os.path.relpath(path, root).split(os.sep):
+        probe = os.path.join(probe, part)
+        if os.path.islink(probe):
+            raise Fatal("[tor] identity %r goes through a symlink (%s); refusing" % (value, probe))
+    return path
+
+
+def _remove_key_copies(repo: str, key_dir: str) -> None:
+    """Delete the installed key folder and every other key folder that came
+    along in the repository's identity/ directory; say so if it fails."""
+    targets = [key_dir]
+    keys = os.path.join(os.path.realpath(repo), "identity")
+    if os.path.isdir(keys) and not os.path.islink(keys):
+        targets += [os.path.join(keys, n) for n in os.listdir(keys)
+                    if os.path.isfile(os.path.join(keys, n, "hs_ed25519_secret_key"))]
+    for path in dict.fromkeys(targets):
+        if os.path.islink(path):
+            os.unlink(path)
+            continue
+        if os.path.isdir(path):
+            shutil.rmtree(path, ignore_errors=True)
+        if os.path.lexists(path):
+            warn("could not delete the key copy %s: delete it by hand (the address is installed; "
+                 "keep your original offline)" % path)
+        else:
+            info("removed the copy of an address key from %s (keep your original offline)"
+                 % os.path.relpath(path, repo))
+
+
 def _copy_tree(src: str, dst: str) -> None:
     # A symlink in the repository could pull any file (say /etc/shadow) into
     # the world-readable program directory: refuse them.
@@ -510,14 +552,22 @@ def install(args) -> int:
     # --identity wins; otherwise [tor] identity (relative to the repository).
     key_dir = args.identity or settings.parser.get("tor", "identity").strip()
     from_config = bool(key_dir) and not args.identity
-    if from_config and not os.path.isabs(key_dir):
-        key_dir = os.path.join(repo, key_dir)
-    if from_config and not os.path.exists(key_dir) and \
-            os.path.exists(os.path.join(HS_DIR, "hs_ed25519_secret_key")):
-        # Removed from this copy after an earlier install (see below):
-        # the installed address stays.
-        info("[tor] identity folder not present here; keeping the installed address")
-        key_dir, from_config = "", False
+    configured = key_dir if from_config else ""
+    if from_config:
+        key_dir = _config_key_dir(repo, key_dir)
+    if from_config and not os.path.lexists(key_dir):
+        removed = state.get("identity_removed", {})
+        if removed.get("path") == configured and \
+                removed.get("address") == tor.onion_address():
+            # This copy deleted it after an earlier install (see below):
+            # the installed address stays.
+            info("[tor] identity folder was removed after the last install; keeping the "
+                 "installed address %s" % removed["address"])
+            key_dir, from_config = "", False
+        else:
+            raise Fatal("[tor] identity = %s: no such folder in this copy. Check the path (the "
+                        "wizard writes identity/<address>.onion), or empty the setting to keep "
+                        "the current address" % configured)
     new_identity = identity.read_identity(os.path.abspath(key_dir)) if key_dir else None
     ssh = preflight(settings, services, state, args)
     if args.stop_system_tor:
@@ -752,13 +802,12 @@ def install(args) -> int:
     # Consent to direct traffic is recorded, so later runs (daily updates)
     # can tell an accepted setting from a config edited after the fact.
     state["allow_direct"] = bool(args.allow_direct)
-    if from_config and new_identity and os.path.isdir(key_dir):
+    if from_config and new_identity:
         # The key now lives where tor keeps it; a second copy on this server
         # would only be another place to steal it from. The original stays
         # on the operator's computer.
-        shutil.rmtree(key_dir, ignore_errors=True)
-        info("removed the copy of the address key from %s (it is installed; keep your "
-             "original offline)" % os.path.relpath(key_dir, repo))
+        state["identity_removed"] = {"path": configured, "address": new_identity["address"]}
+        _remove_key_copies(repo, key_dir)
     state.update({"install_complete": True, "version": __version__,
                   "init": services.kind, "family": distro.family})
     save_state(state)

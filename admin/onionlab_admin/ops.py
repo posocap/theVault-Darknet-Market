@@ -357,7 +357,7 @@ def _apply_client_change(services: Services) -> None:
         uploaded, failed = ctl.upload_stats
     if not published:
         raise Fatal("tor did not publish an updated descriptor within 10 minutes")
-    ok("updated descriptor published to %d onion directories" % uploaded)
+    ok("updated descriptor accepted by %d of %d onion directories" % (uploaded, uploaded + failed))
     if failed:
         warn("%d directories did not confirm the update; until their copy expires (at most a "
              "few hours) they may still hand out the previous descriptor" % failed)
@@ -575,7 +575,7 @@ def update(args) -> int:
                 # only systemd's network confinement could stop a direct fetch.
                 raise Fatal("updates through Tor are supported here only with apt or dnf, or "
                             "under systemd; update manually through Tor")
-            from .torclient import BootstrapFailed
+            from . import torclient
             sets = _update_bridge_sets(settings, state)
             for n, lines in enumerate(sets):
                 last = n == len(sets) - 1
@@ -588,14 +588,20 @@ def update(args) -> int:
                         finally:
                             pk.close()
                     break
-                except BootstrapFailed as exc:
-                    if last:
+                except Fatal as exc:
+                    # Never start another client while one could not be
+                    # stopped: that would lift the guard on its live proxy.
+                    if last or torclient._STUCK:
                         raise
-                    # Unused spares that do not connect are dropped; the
-                    # service's own (working) bridges are tried next.
-                    bridges.mark_bad(state, lines)
-                    save_state(state)
-                    warn("spare bridges did not connect (%s); trying the service's bridges" % exc)
+                    if isinstance(exc, torclient.BootstrapFailed) and exc.bridge_fault:
+                        # Unused spares that do not connect are dropped.
+                        bridges.mark_bad(state, lines)
+                        save_state(state)
+                        warn("spare bridges did not connect (%s); trying the service's bridges"
+                             % exc)
+                    else:
+                        warn("update through the spare bridges failed (%s); trying the "
+                             "service's bridges" % exc)
         except Fatal as exc:
             # Never fall back to a direct connection.
             raise Fatal("updates skipped (they only run through Tor): %s" % exc)
@@ -749,6 +755,10 @@ def uninstall(args) -> int:
     # it has just been acted on. Identity backups hold secret keys: purge only.
     provenance = {} if args.remove_packages else \
         {k: state[k] for k in ("packages_added", "disabled_units") if state.get(k)}
+    if not args.purge and state.get("identity_removed"):
+        # The address stays installed, so a reinstall from the same copy
+        # (whose key folder was deleted after the first install) keeps it.
+        provenance["identity_removed"] = state["identity_removed"]
     if args.purge:
         remove_path(STATE_DIR)
     else:

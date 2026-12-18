@@ -389,6 +389,8 @@ def login_keys(pw, conf: dict) -> list:
     """'type base64' of keys that give this account a normal SSH login:
     not comments, CA lines, forced-command or address-restricted keys, not
     revoked, in files sshd's StrictModes accepts."""
+    if _first(conf, "pubkeyauthentication", "yes").lower() == "no":
+        return []                       # sshd accepts no keys at all for this account
     strict = _first(conf, "strictmodes", "yes").lower() == "yes"
     keys = []
     for path in _key_files(pw, conf):
@@ -457,13 +459,18 @@ def admins_with_keys(conf: dict) -> list:
 
 def admin_public_keys() -> list:
     """Keys of administrators who can log in, used to verify signed package
-    bundles (the same people who could install by hand)."""
+    bundles (the same people who could install by hand). Each account is
+    judged by the settings sshd applies to IT (Match blocks included), the
+    same way admins_with_keys() decides who may install."""
     conf = sshd_effective() if sshd_binary() else {}
     keys = []
     for pw in admin_users():
-        if conf and not account_can_log_in(pw, conf):
+        c = user_conf(pw.pw_name, conf) if conf else conf
+        if any(v.lower() != "none" for v in c.get("authorizedkeyscommand", ["none"])):
+            continue                    # keys we cannot see: never trusted as signers
+        if c and not account_can_log_in(pw, c):
             continue
-        keys.extend(login_keys(pw, conf))
+        keys.extend(login_keys(pw, c))
     return list(dict.fromkeys(keys))
 
 

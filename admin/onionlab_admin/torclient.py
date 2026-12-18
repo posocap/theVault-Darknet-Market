@@ -44,7 +44,19 @@ BOOTSTRAP_TIMEOUT = 600
 
 
 class BootstrapFailed(Fatal):
-    """The update client could not connect (bridges dead or blocked)."""
+    """The update client could not connect. ``bridge_fault`` is True only
+    when tor ran but could not get through (the bridges are to blame), not
+    when tor itself failed to start here."""
+
+    def __init__(self, message: str, bridge_fault: bool = False):
+        super().__init__(message)
+        self.bridge_fault = bridge_fault
+
+
+# Set when an update tor client could not be stopped: its ports stay
+# guarded, and no other client may start (starting one re-writes the guard,
+# which would expose the live one).
+_STUCK = False
 
 
 def torrc_text(bridge_lines: list, socks: int = 0, http: int = 0) -> str:
@@ -81,6 +93,9 @@ def _allowed_uids() -> list:
 
 def guard_ports(ports: list) -> None:
     """Only root (and apt's download user) may use the update proxy."""
+    if _STUCK:
+        raise Fatal("a previous update tor client could not be stopped; not starting another "
+                    "(its proxy stays restricted to root)")
     nft = which("nft")
     if not nft:
         raise Fatal("nftables is needed to keep other local users off the update proxy; "
@@ -171,7 +186,7 @@ def tor_proxy(tor_bin: str, bridge_lines: list, systemd: bool = True,
                 last = "%d%%: %s" % (progress, summary)
                 if time.monotonic() > deadline:
                     raise BootstrapFailed("update tor client did not bootstrap within %d s (%s)"
-                                          % (timeout, last))
+                                          % (timeout, last), bridge_fault=True)
                 time.sleep(2)
             got_socks = _port(ctl.getinfo("net/listeners/socks").get("net/listeners/socks", ""))
             got_http = _port(ctl.getinfo("net/listeners/httptunnel")
@@ -202,4 +217,6 @@ def tor_proxy(tor_bin: str, bridge_lines: list, systemd: bool = True,
             unguard()                  # only once tor is really gone
         else:
             # Never expose a live proxy: keep the restriction in place.
+            global _STUCK
+            _STUCK = True
             warn("the update tor client did not stop; its ports stay restricted to root")

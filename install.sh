@@ -53,32 +53,59 @@ verify_bundle() {
   # not revoked, and of a type sshd accepts.
   command -v sshd >/dev/null 2>&1 || die "sshd is needed to decide whose keys may sign the bundle"
   mkdir -p /run/sshd 2>/dev/null || true
-  conf=$(sshd -T -C user=root,host=localhost,addr=127.0.0.1 2>/dev/null) \
+  # Match blocks are judged for the address this install runs over, as the
+  # Python check does (127.0.0.1 when not over SSH).
+  caddr=$(printf '%s' "${SSH_CONNECTION:-}" | awk '{print $1}')
+  case "$caddr" in ""|*[!0-9a-fA-F:.]*) caddr=127.0.0.1 ;; esac
+  conf=$(sshd -T -C "user=root,host=localhost,addr=$caddr" 2>/dev/null) \
     || die "cannot read the sshd configuration"
+  rhome=$(getent passwd root | cut -d: -f6)
+  case "$rhome" in /*) ;; *) nope_home=1; rhome=/root ;; esac
   get() { printf '%s\n' "$conf" | awk -v k="$1" '$1==k {sub($1" ", ""); print; exit}'; }
   nope() { die "Python 3 is missing and $1: install python3 first (or log in as root with a key)"; }
   case "$(get permitrootlogin)" in yes|prohibit-password|without-password) ;; *)
     nope "root cannot log in with a key here" ;; esac
   case "$(get authorizedkeyscommand)" in ""|none) ;; *) nope "keys come from AuthorizedKeysCommand" ;; esac
+  [ "$(get pubkeyauthentication)" != no ] || nope "sshd does not accept keys (PubkeyAuthentication no)"
+  [ -z "${nope_home:-}" ] || nope "root has no home directory"
   case "$(getent passwd root | cut -d: -f7)" in */nologin|*/false|"") nope "root has no login shell" ;; esac
   if [ "$(get usepam)" != yes ] && grep -q '^root:!' /etc/shadow 2>/dev/null; then
     nope "root is locked"
   fi
   rgroups=$(id -Gn root)
-  pmatch() { # $1 = name, rest = sshd patterns (user@host patterns never count)
+  # Both errs toward refusing (this check must be a subset of sshd's):
+  # Deny lists match on the user part even of user@host patterns and ignore
+  # negations; Allow lists ignore user@host patterns and fail on any
+  # negation that matches (sshd: a matching !pattern fails the whole list).
+  pdeny() { # $1 = name, rest = patterns
     n=$1; shift
-    for pat in "$@"; do case "$pat" in *@*) continue ;; esac; case "$n" in $pat) return 0 ;; esac; done
+    for pat in "$@"; do
+      pat=${pat%%@*}
+      case "$pat" in '!'*) continue ;; esac
+      case "$n" in $pat) return 0 ;; esac
+    done
+    return 1
+  }
+  pallow() {
+    n=$1; shift
+    for pat in "$@"; do
+      case "$pat" in '!'*) case "$n" in ${pat#!}) return 1 ;; esac ;; esac
+    done
+    for pat in "$@"; do
+      case "$pat" in *@*|'!'*) continue ;; esac
+      case "$n" in $pat) return 0 ;; esac
+    done
     return 1
   }
   set -f
   du=$(get denyusers); dg=$(get denygroups); au=$(get allowusers); ag=$(get allowgroups)
   # shellcheck disable=SC2086
-  { [ -n "$du" ] && pmatch root $du; } && nope "root is in DenyUsers"
-  for g in $rgroups; do { [ -n "$dg" ] && pmatch "$g" $dg; } && nope "a root group is in DenyGroups"; done
+  { [ -n "$du" ] && pdeny root $du; } && nope "root is in DenyUsers"
+  for g in $rgroups; do { [ -n "$dg" ] && pdeny "$g" $dg; } && nope "a root group is in DenyGroups"; done
   # shellcheck disable=SC2086
-  if [ -n "$au" ] && ! pmatch root $au; then nope "root is not in AllowUsers"; fi
+  if [ -n "$au" ] && ! pallow root $au; then nope "root is not in AllowUsers"; fi
   if [ -n "$ag" ]; then
-    okg=no; for g in $rgroups; do pmatch "$g" $ag && okg=yes; done
+    okg=no; for g in $rgroups; do pallow "$g" $ag && okg=yes; done
     [ "$okg" = yes ] || nope "no root group is in AllowGroups"
   fi
   set +f
@@ -86,14 +113,14 @@ verify_bundle() {
   revoked=$(get revokedkeys)
   allowed=$(mktemp)
   for f in $(get authorizedkeysfile); do
-    f=$(printf '%s' "$f" | sed 's|%h|/root|g; s|%u|root|g; s|%%|%|g')
-    case "$f" in /*) ;; *) f="/root/$f" ;; esac
+    f=$(printf '%s' "$f" | sed "s|%h|$rhome|g; s|%u|root|g; s|%%|%|g")
+    case "$f" in /*) ;; *) f="$rhome/$f" ;; esac
     [ -f "$f" ] || continue
     unsafe=no; p=$f
     while :; do
       [ "$(stat -c %u "$p")" = 0 ] || unsafe=yes
       case "$(stat -c %a "$p")" in *[2367]?|*[2367]) unsafe=yes ;; esac
-      [ "$p" = /root ] || [ "$p" = / ] && break
+      [ "$p" = "$rhome" ] || [ "$p" = / ] && break
       p=$(dirname "$p")
     done
     [ "$unsafe" = no ] || continue          # sshd's StrictModes would ignore it

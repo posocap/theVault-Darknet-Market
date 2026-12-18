@@ -519,3 +519,14 @@ and reports them in `status` (a VM gets the full sandbox).
 | `both` (two factors) | the password is checked first; the challenge carries the password-verified user and the signature must come from that same account |
 | usernames | `suggested`/`assigned`: two words + digits from `secrets`; an assigned name is HMAC-bound to the form (1 h) so it cannot be edited |
 | not done | OpenPGP v6 keys/signatures and key expiry/revocation are not consulted (the registered key is the credential) |
+
+## 11. Delta2 audit resolution (AUDIT-MIDAS-DELTA2-cdd329d)
+
+| finding | resolution |
+|---|---|
+| Python signer ignored per-user Match | `admin_public_keys()` judges each admin by `user_conf()` (Match included), skips AuthorizedKeysCommand accounts, and `login_keys()` returns nothing under `PubkeyAuthentication no`; unit-tested |
+| shell signer context | Match evaluated for the real client address (`SSH_CONNECTION`), root's home from the passwd database, `PubkeyAuthentication no` refused; Deny lists match the user part of user@host and ignore negations, Allow lists ignore user@host and fail on a matching `!pattern` (both stricter than sshd) |
+| HSDir wait | field order checked against a live tor 0.4.9.16 (`HS_DESC <action> <address> <auth> <hsdir> ...`: the code already read the HSDir). Real defect found: one HSDir can receive both descriptors and UPLOADED names only the HSDir, so pending uploads are now counted per HSDir, not a set; all-failed returns after 30 s quiet instead of the 10-min deadline; the summary says "accepted by N of M" |
+| update failover exposure | an update client that cannot be stopped sets a flag: no further client starts (its guard is never rewritten) and failover aborts; failover also covers a download failing after bootstrap; spares are marked bad only when tor ran but could not get through |
+| key-copy deletion | `[tor] identity` must be a relative folder inside the repository, no symlinks on the way; every key folder in the copy's `identity/` is deleted and a failed deletion is reported; a missing folder is an error unless it is the one an earlier install removed (recorded, kept across non-purge uninstall) |
+| low | rsync instructions add `--delete` and exclude `.env.*`; a future-dated bundle is refused and the recorded time is never later than now (§9) |

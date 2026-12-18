@@ -258,7 +258,12 @@ class TorControl:
         if trigger is not None:
             trigger(self)
         last_report = 0.0
-        pending, uploaded, failed, last_event = set(), 0, 0, time.monotonic()
+        # Pending uploads per directory: tor uploads two descriptors (this and
+        # the next time period) and one directory can receive both, while the
+        # UPLOADED/FAILED events name only the directory. So count, not a set.
+        # Event fields (tor 0.4.x): HS_DESC <action> <address> <auth> <hsdir> ...
+        pending: dict = {}
+        uploaded, failed, last_event = 0, 0, time.monotonic()
         self.upload_stats = (0, 0)
         try:
             while time.monotonic() < deadline:
@@ -268,10 +273,13 @@ class TorControl:
                         continue
                     hsdir = event[4] if len(event) > 4 else ""
                     if event[1] == "UPLOAD":
-                        pending.add(hsdir)
+                        pending[hsdir] = pending.get(hsdir, 0) + 1
                         last_event = time.monotonic()
                     elif event[1] in ("UPLOADED", "FAILED"):
-                        pending.discard(hsdir)
+                        if pending.get(hsdir, 0) > 1:
+                            pending[hsdir] -= 1
+                        else:
+                            pending.pop(hsdir, None)
                         last_event = time.monotonic()
                         if event[1] == "UPLOADED":
                             uploaded += 1
@@ -280,8 +288,11 @@ class TorControl:
                         self.upload_stats = (uploaded, failed)
                         if event[1] == "UPLOADED" and not all_dirs:
                             return True
-                if all_dirs and uploaded and not pending and time.monotonic() - last_event >= 10:
+                quiet = time.monotonic() - last_event
+                if all_dirs and uploaded and not pending and quiet >= 10:
                     return True
+                if all_dirs and failed and not uploaded and not pending and quiet >= 30:
+                    return False        # every upload failed: say so now, not at the deadline
                 try:
                     line = self._readline(min(5.0, max(0.1, deadline - time.monotonic())))
                 except ControlTimeout:
@@ -295,7 +306,7 @@ class TorControl:
             if all_dirs and uploaded:
                 # Tor does not always report the result of every upload;
                 # unconfirmed ones count as not accepted.
-                self.upload_stats = (uploaded, failed + len(pending))
+                self.upload_stats = (uploaded, failed + sum(pending.values()))
                 return True
             return False
         finally:

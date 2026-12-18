@@ -184,10 +184,12 @@ identity = identity/mysite….onion
 
 That folder **is** the address: whoever has it can run your site. It is
 never committed to git. Keep a copy offline. When you deploy, it travels
-with the folder; after a successful install the installer deletes the copy
-from the server's folder (tor keeps its own), and later installs keep the
-installed address. To check which address the
-config will use:
+with the folder; after a successful install the installer deletes every
+key folder in the server's copy of `identity/` (tor keeps its own copy), and
+later installs keep the installed address. The setting must name a folder
+inside the repository; if it names one that does not exist (a typo, say),
+the installer stops instead of quietly keeping the old address. To check
+which address the config will use:
 
 ```sh
 python3 wizard.py check      # prints "onion address: ..."
@@ -215,7 +217,7 @@ python3 wizard.py check      # prints "onion address: ..."
 ### Copy and install
 
 ```sh
-rsync -a --exclude .git --exclude .env --exclude "*.bak" ./ root@SERVER:onionlab/
+rsync -a --delete --exclude .git --exclude .env --exclude ".env.*" --exclude "*.bak" ./ root@SERVER:onionlab/
 ssh root@SERVER
 cd onionlab && ./install.sh
 ```
@@ -232,7 +234,7 @@ Any change, small or large, works the same way:
 
 1. Change your copy on your computer (section 4).
 2. `python3 wizard.py check` and `python3 wizard.py preview`.
-3. `rsync -a --exclude .git --exclude .env --exclude "*.bak" ./ root@SERVER:onionlab/`
+3. `rsync -a --delete --exclude .git --exclude .env --exclude ".env.*" --exclude "*.bak" ./ root@SERVER:onionlab/`
 4. On the server: `cd onionlab && ./install.sh`
 
 The address and the accounts database stay the same.

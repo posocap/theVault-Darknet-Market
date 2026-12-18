@@ -671,5 +671,98 @@ class ControlDataBlockBoundTest(unittest.TestCase):
             b.close()
 
 
+class Delta2Tests(unittest.TestCase):
+    """AUDIT-MIDAS-DELTA2-cdd329d."""
+
+    KEY = Round3SshKeyTests.KEY
+
+    def _home(self, tmp):
+        import types
+        os.chmod(tmp, 0o700)
+        os.makedirs(os.path.join(tmp, ".ssh"), 0o700)
+        path = os.path.join(tmp, ".ssh", "authorized_keys")
+        write(path, self.KEY + "\n")
+        os.chmod(path, 0o600)
+        return types.SimpleNamespace(pw_name="admin", pw_dir=tmp, pw_uid=os.getuid(),
+                                     pw_gid=os.getgid(), pw_shell="/bin/bash")
+
+    def test_signer_keys_follow_per_user_match(self):
+        from unittest import mock
+        base = {"authorizedkeysfile": [".ssh/authorized_keys"], "strictmodes": ["yes"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            pw = self._home(tmp)
+            with mock.patch.object(host, "admin_users", return_value=[pw]), \
+                    mock.patch.object(host, "sshd_binary", return_value="/usr/sbin/sshd"), \
+                    mock.patch.object(host, "sshd_effective", return_value=base), \
+                    mock.patch.object(host, "_user_groups", return_value=[]), \
+                    mock.patch.object(host, "_locked", return_value=False):
+                with mock.patch.object(host, "user_conf", return_value=base):
+                    self.assertEqual(len(host.admin_public_keys()), 1)
+                # A Match block denying this admin: its keys sign nothing.
+                denied = dict(base, denyusers=["admin"])
+                with mock.patch.object(host, "user_conf", return_value=denied):
+                    self.assertEqual(host.admin_public_keys(), [])
+                no_keys = dict(base, pubkeyauthentication=["no"])
+                with mock.patch.object(host, "user_conf", return_value=no_keys):
+                    self.assertEqual(host.admin_public_keys(), [])
+                command = dict(base, authorizedkeyscommand=["/bin/fetch %u"])
+                with mock.patch.object(host, "user_conf", return_value=command):
+                    self.assertEqual(host.admin_public_keys(), [])
+
+    def test_upload_count_per_directory(self):
+        import time as _t
+        from unittest import mock
+        from onionlab_admin import torctl
+        c = TorControl.__new__(TorControl)
+        c.sock, c._events = None, []
+        addr = "a" * 56
+        for line in ("HS_DESC UPLOAD %s UNKNOWN $AA~x descA HSDIR_INDEX=1" % addr,
+                     "HS_DESC UPLOAD %s UNKNOWN $AA~x descB HSDIR_INDEX=2" % addr,
+                     "HS_DESC UPLOAD %s UNKNOWN $BB~y descA HSDIR_INDEX=3" % addr,
+                     "HS_DESC UPLOADED %s UNKNOWN $AA~x" % addr,
+                     "HS_DESC UPLOADED %s UNKNOWN $BB~y" % addr):
+            c._events.append([line])
+
+        def timeout(_t):
+            raise torctl.ControlTimeout("quiet")
+        with mock.patch.object(c, "command"), mock.patch.object(c, "_readline", timeout):
+            self.assertTrue(c.wait_for_upload(addr, _t.monotonic() + 0.3, all_dirs=True))
+        # One directory still owes a reply for its second descriptor.
+        self.assertEqual(c.upload_stats, (2, 1))
+
+    def test_key_folder_must_be_inside_the_repository(self):
+        from onionlab_admin import install
+        with tempfile.TemporaryDirectory() as repo:
+            os.makedirs(os.path.join(repo, "identity", "x.onion"))
+            self.assertEqual(install._config_key_dir(repo, "identity/x.onion"),
+                             os.path.join(os.path.realpath(repo), "identity", "x.onion"))
+            for bad in ("/etc", ".", "./", "..", "../x", "identity/../../x"):
+                with self.assertRaises(Fatal):
+                    install._config_key_dir(repo, bad)
+            os.symlink("/tmp", os.path.join(repo, "identity", "link"))
+            with self.assertRaises(Fatal):
+                install._config_key_dir(repo, "identity/link/x")
+
+    def test_every_key_copy_is_removed(self):
+        from onionlab_admin import install
+        with tempfile.TemporaryDirectory() as repo:
+            for name in ("a.onion", "b.onion"):
+                os.makedirs(os.path.join(repo, "identity", name))
+                write(os.path.join(repo, "identity", name, "hs_ed25519_secret_key"), "k")
+            os.makedirs(os.path.join(repo, "identity", "notes"))
+            install._remove_key_copies(repo, os.path.join(repo, "identity", "a.onion"))
+            self.assertEqual(os.listdir(os.path.join(repo, "identity")), ["notes"])
+
+    def test_no_second_update_client_while_one_is_stuck(self):
+        from onionlab_admin import torclient
+        torclient._STUCK = True
+        try:
+            with self.assertRaises(Fatal):
+                torclient.guard_ports([1, 2])
+        finally:
+            torclient._STUCK = False
+
+
+
 if __name__ == "__main__":
     unittest.main()
