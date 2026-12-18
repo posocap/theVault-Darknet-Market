@@ -13,6 +13,9 @@ Each piece is a drop-in file of ours, removed by uninstall:
   and clock skew, a known way to fingerprint a hidden service's host).
 * Logs (systemd-journald): kept in memory only, capped, and dropped after
   two days, so the disk holds no history of tor's activity or timing.
+* Name resolver (systemd-resolved): LLMNR and multicast DNS off. Both are on
+  by default on some images (Fedora Cloud): they listen on public addresses
+  (5355, 5353) and answer the local network with this machine's hostname.
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ from .common import Fatal, in_container, info, ok, run, warn, which, write_file
 SYSCTL_PATH = "/etc/sysctl.d/zz-onionlab.conf"
 COREDUMP_PATH = "/etc/systemd/coredump.conf.d/zz-onionlab.conf"
 JOURNALD_PATH = "/etc/systemd/journald.conf.d/zz-onionlab.conf"
+RESOLVED_PATH = "/etc/systemd/resolved.conf.d/zz-onionlab.conf"
 OLD_PATHS = ("/etc/sysctl.d/90-onionlab.conf", "/etc/systemd/coredump.conf.d/50-onionlab.conf",
              "/etc/systemd/journald.conf.d/50-onionlab.conf")
 # Keys where a higher existing value is stricter than ours: keep it.
@@ -200,6 +204,31 @@ def apply_logs(services, state: dict, purge_old: bool = False) -> None:
     ok("system logs kept in memory only (2 days, 64 MB)")
 
 
+def apply_resolver(services, state: dict) -> None:
+    """Switch off systemd-resolved's LLMNR and mDNS listeners (always: they
+    serve nothing an onion service needs and announce the hostname)."""
+    if services.kind != "systemd" or run(["systemctl", "is-active", "--quiet",
+                                           "systemd-resolved"], check=False).returncode != 0:
+        return
+    write_file(RESOLVED_PATH, "# onionlab: no LLMNR or multicast DNS (public listeners that "
+               "announce the hostname)\n[Resolve]\nLLMNR=no\nMulticastDNS=no\n", 0o644)
+    if run(["systemctl", "restart", "systemd-resolved"], check=False).returncode != 0:
+        raise Fatal("systemd-resolved did not restart after switching off LLMNR/mDNS")
+    from . import host
+    import time
+    for _ in range(10):
+        left = [s for s in host.public_listeners() + host.public_udp_listeners(set())
+                if host.stock_resolver_listener(s)]
+        if not left:
+            break
+        time.sleep(1)
+    else:
+        raise Fatal("systemd-resolved still listens on %s after LLMNR/mDNS were switched off"
+                    % ", ".join(str(s["port"]) for s in left))
+    state["resolver_multicast_off"] = True
+    ok("name resolver: LLMNR and multicast DNS off (no public listeners)")
+
+
 def remove(services, state: dict) -> None:
     # Put back the values the system had before onionlab (live), so nothing
     # waits for a reboot.
@@ -217,6 +246,12 @@ def remove(services, state: dict) -> None:
             removed = True
     if removed and services.kind == "systemd":
         run(["systemctl", "restart", "systemd-journald"], check=False)
+    if os.path.exists(RESOLVED_PATH):
+        os.unlink(RESOLVED_PATH)
+        removed = True
+        if services.kind == "systemd":
+            run(["systemctl", "try-restart", "systemd-resolved"], check=False)
+    state.pop("resolver_multicast_off", None)
     state.pop("kernel_hardening", None)
     state.pop("volatile_logs", None)
     if removed:
@@ -247,6 +282,7 @@ def apply(settings, services, state: dict, purge_old: bool = False) -> None:
         os.unlink(JOURNALD_PATH)
         run(["systemctl", "restart", "systemd-journald"], check=False)
         state.pop("volatile_logs", None)
+    apply_resolver(services, state)
 
 
 __all__ = ["apply", "remove", "sysctl_mismatches", "Fatal"]

@@ -546,3 +546,19 @@ and reports them in `status` (a VM gets the full sandbox).
 | stuck update client across runs | recorded on disk; each run stops and confirms the old client is gone before rewriting the guard, else refuses |
 | key folder containment | `[tor] identity` must be inside `identity/`; the removal is recorded only after the folder is verifiably gone |
 | accepted | Match Host is evaluated as localhost (sshd's reverse lookup of the admin is unknowable offline); `--identity` paths outside the repository are not deleted by design |
+
+## 13. Real-VM Fedora 41 (SELinux enforcing) and delta4 (AUDIT-MIDAS-REALVM-FEDORA41, AUDIT-MIDAS-DELTA4-01b5309)
+
+Decided SELinux model: tor runs **confined in the distribution's own `tor_t` domain** (stricter than any systemd option), with the standard policy plus one rule. Verified against the policy itself (`sesearch` on Fedora's targeted policy; the module built with `semodule -n -i` in a Fedora 41 container):
+
+| finding | resolution |
+|---|---|
+| HIGH tor never starts (NNP blocks init_t -> tor_t) | the policy has no `nnp_transition` init_t -> tor_t, so on SELinux systems the tor unit (and the update tor client) run with `NoNewPrivileges=no`; every other sandbox option stays. Without SELinux nothing changes. |
+| labels not applied | `restorecon -R` after the installer creates its directories, and `ExecStartPre=+restorecon` in the tor and app units on every start (systemd recreates RuntimeDirectory with `var_run_t`; this also covers reboots) |
+| tor_t cannot reach the app (found here, not in the VM report) | standard tor_t may connect to no Unix socket except systemd-socket-proxyd's; the app's socket directory is labelled `tor_var_run_t` and one CIL rule is loaded: `(allow tor_t unconfined_service_t (unix_stream_socket (connectto)))` (removed by uninstall) |
+| failures not explained | a failed tor start shows tor's last log lines and recent SELinux denials naming tor |
+| MEDIUM stock LLMNR listener blocks install | systemd-resolved's LLMNR (5355) and mDNS (5353) listeners are recognised by preflight and switched off by hardening (resolved.conf.d drop-in, verified closed, removed by uninstall) |
+| checked, fine | tor_t may connect to any port, execute bridge transports in /usr/bin, and bind loopback ports in the ephemeral range (not name_bind-checked), so the update client works confined |
+| delta4 low | `admins_with_keys` returns nobody when sshd's settings are unreadable; the stuck-client check fails closed without pgrep outside systemd |
+| accepted (low) | the unknown-user dummy verification equalizes Ed25519 cost only |
+| still to run on the real VM | install with these fixes; client-auth add/remove; bundle + bridges; reboot; uninstall |

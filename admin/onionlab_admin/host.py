@@ -23,7 +23,7 @@ import tempfile
 import socket
 import struct
 
-from .common import (APP_USER, UPDATE_DIR, NFT_PATH, SSHD_DROPIN, TOR_DATA_DIR, TOR_RUN_DIR, TORRC_PATH, Fatal, Services, in_container, info, ok, restorecon, run,
+from .common import (APP_RUN_DIR, APP_USER, UPDATE_DIR, NFT_PATH, SSHD_DROPIN, TOR_DATA_DIR, TOR_RUN_DIR, TORRC_PATH, Fatal, Services, in_container, info, ok, restorecon, run,
                      selinux_enabled, warn, which, write_file)
 
 # ======================================================================= sockets
@@ -158,6 +158,13 @@ def _socket_units() -> dict:
             if match:
                 ports[int(match.group(1))] = cols[2].split(",")[0]
     return ports
+
+
+def stock_resolver_listener(sock: dict) -> bool:
+    """systemd-resolved's LLMNR (5355) or mDNS (5353) listener: on by default
+    on some images; hardening switches both off (hardening.apply_resolver)."""
+    name = (sock.get("comm") or "") + " " + os.path.basename(sock.get("exe") or "")
+    return sock.get("port") in (5353, 5355) and "systemd-resolve" in name
 
 
 def public_listeners() -> list:
@@ -456,9 +463,11 @@ def admins_with_keys(conf: dict) -> list:
 
     Returns [] if keys are supplied by an AuthorizedKeysCommand we cannot
     evaluate (then we must not assume key access exists)."""
+    if not conf:
+        return []                       # sshd absent or unreadable: nobody counts (fail closed)
     found = []
     for pw in admin_users():
-        c = user_conf(pw.pw_name, conf) if conf else conf
+        c = user_conf(pw.pw_name, conf)
         if c is None:
             continue                    # sshd could not evaluate this account
         if any(v.lower() != "none" for v in c.get("authorizedkeyscommand", ["none"])):
@@ -936,7 +945,45 @@ SELINUX_CONTEXTS = (
     (TOR_RUN_DIR + "(/.*)?", "tor_var_run_t"),
     (TORRC_PATH, "tor_etc_t"),
     (UPDATE_DIR + "(/.*)?", "tor_var_lib_t"),
+    # The app's socket directory: tor_t may create/write sockets only in
+    # its own runtime type, so the app's socket lives in that type too.
+    (APP_RUN_DIR + "(/.*)?", "tor_var_run_t"),
 )
+# The one rule the standard tor policy lacks: tor_t may connect to the
+# web app's Unix socket (the app runs as unconfined_service_t, the domain
+# systemd gives a Python service). Common Intermediate Language, loaded
+# with semodule (no policy compiler needed on the server).
+SELINUX_MODULE = "onionlab"
+SELINUX_CIL = "(allow tor_t unconfined_service_t (unix_stream_socket (connectto)))\n"
+SELINUX_RELABEL = (TOR_DATA_DIR, TOR_RUN_DIR, TORRC_PATH, UPDATE_DIR, APP_RUN_DIR)
+
+
+def selinux_unit_values() -> dict:
+    """Unit lines that depend on SELinux. With SELinux, tor must enter its
+    own tor_t domain (the distribution's tor policy confines it far more
+    tightly than any systemd option), and NoNewPrivileges forbids exactly
+    that transition, so it is off for tor only; systemd also recreates
+    runtime directories with a generic label at every start, so they are
+    relabelled first (the "+" runs that step as root)."""
+    if not selinux_enabled():
+        return {"TOR_NNP": "NoNewPrivileges=yes", "TOR_RELABEL": "", "APP_RELABEL": ""}
+    restorecon = which("restorecon") or "/usr/sbin/restorecon"
+    return {
+        "TOR_NNP": "# SELinux: tor runs confined in its tor_t domain; NoNewPrivileges would\n"
+                   "# forbid entering it (init_t -> tor_t has no nnp_transition).\n"
+                   "NoNewPrivileges=no",
+        "TOR_RELABEL": "ExecStartPre=+%s -R %s %s" % (restorecon, TOR_RUN_DIR, TOR_DATA_DIR),
+        "APP_RELABEL": "ExecStartPre=+%s -R %s" % (restorecon, APP_RUN_DIR),
+    }
+
+
+def selinux_relabel() -> None:
+    """Apply the file contexts to everything that exists now."""
+    if not selinux_enabled():
+        return
+    for path in SELINUX_RELABEL:
+        if os.path.lexists(path):
+            restorecon(path, recursive=True)
 
 
 def selinux_setup(packages, state: dict) -> None:
@@ -956,18 +1003,34 @@ def selinux_setup(packages, state: dict) -> None:
         else:
             run([semanage, "fcontext", "-a", "-t", setype, spec])
     state["selinux_fcontexts"] = [spec for spec, _ in SELINUX_CONTEXTS]
-    for path in (TOR_DATA_DIR, TORRC_PATH, UPDATE_DIR):
-        if os.path.exists(path):
-            restorecon(path, recursive=True)
-    ok("SELinux: tor instance paths labelled for the standard tor policy")
+    semodule = which("semodule")
+    if not semodule:
+        raise Fatal("SELinux is enabled but 'semodule' is unavailable")
+    loaded = run([semodule, "-l"], check=False).stdout.split()
+    if SELINUX_MODULE not in loaded:
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, SELINUX_MODULE + ".cil")
+            with open(path, "w", encoding="ascii") as fh:
+                fh.write(SELINUX_CIL)
+            proc = run([semodule, "-i", path], check=False)
+        if proc.returncode != 0:
+            raise Fatal("could not load the SELinux rule that lets tor reach the web app: %s"
+                        % (proc.stderr or proc.stdout).strip())
+        if SELINUX_MODULE not in run([semodule, "-l"], check=False).stdout.split():
+            raise Fatal("the SELinux rule for tor -> web app did not load")
+    state["selinux_module"] = SELINUX_MODULE
+    selinux_relabel()
+    ok("SELinux: tor runs confined (tor_t); its paths are labelled for the standard tor policy")
 
 
 def selinux_teardown(state: dict) -> None:
     semanage = which("semanage")
-    if not semanage:
-        return
-    for spec in state.get("selinux_fcontexts", []):
+    for spec in state.get("selinux_fcontexts", []) if semanage else []:
         run([semanage, "fcontext", "-d", spec], check=False)
+    semodule = which("semodule")
+    if state.get("selinux_module") and semodule:
+        run([semodule, "-r", state["selinux_module"]], check=False)
 
 
 def unused_port_check(port: int) -> str | None:

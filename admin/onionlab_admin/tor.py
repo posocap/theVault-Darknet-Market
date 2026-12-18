@@ -246,7 +246,9 @@ def verify_clients_loadable(binary: str) -> None:
                         "refusing to publish it to everyone")
         return
     as_root = os.geteuid() == 0
-    tmp = tempfile.mkdtemp(prefix="clientcheck-")
+    # Inside tor's own state directory, not /tmp: with SELinux, tor runs as
+    # tor_t, which may write only its own labelled paths (tor_var_lib_t).
+    tmp = tempfile.mkdtemp(prefix="clientcheck-", dir=TOR_DATA_DIR)
     try:
         data = os.path.join(tmp, "data")
         os.makedirs(data, 0o700)

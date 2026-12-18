@@ -30,8 +30,8 @@ import subprocess
 import time
 
 from . import bridges as bridgelib
-from .common import (UPDATE_DIR, UPDATE_USER, Fatal, ensure_dir, info, run, warn, which,
-                     write_file)
+from .common import (UPDATE_DIR, UPDATE_USER, Fatal, ensure_dir, info, restorecon, run,
+                     selinux_enabled, warn, which, write_file)
 from .torctl import ControlError, TorControl
 
 DATA_DIR = UPDATE_DIR + "/data"
@@ -120,6 +120,8 @@ def _old_client_gone(use_unit: bool) -> bool:
                check=False).returncode == 0:
             return False
     pgrep = which("pgrep")
+    if not pgrep and not use_unit:
+        return False                    # cannot confirm the old client is gone: fail closed
     if pgrep:
         def left():
             return run([pgrep, "-u", UPDATE_USER, "-f", TORRC], check=False).returncode == 0
@@ -198,9 +200,13 @@ def tor_proxy(tor_bin: str, bridge_lines: list, systemd: bool = True,
     guard_ports([socks, http])
     try:
         if use_unit:
+            # SELinux: the client must enter tor's tor_t domain, which
+            # NoNewPrivileges forbids (see host.selinux_unit_values).
+            nnp = "no" if selinux_enabled() else "yes"
+            restorecon(UPDATE_DIR, recursive=True)
             run(["systemd-run", "--quiet", "--collect", "--unit", UNIT,
                  "-p", "User=" + UPDATE_USER, "-p", "Group=" + UPDATE_USER,
-                 "-p", "NoNewPrivileges=yes", "-p", "PrivateTmp=yes", "-p", "ProtectHome=yes",
+                 "-p", "NoNewPrivileges=" + nnp, "-p", "PrivateTmp=yes", "-p", "ProtectHome=yes",
                  "-p", "ProtectSystem=strict", "-p", "ReadWritePaths=" + UPDATE_DIR,
                  "-p", "LimitCORE=0",
                  tor_bin, "--defaults-torrc", "/dev/null", "-f", TORRC])

@@ -16,7 +16,7 @@ from .common import (APP_CONFIG_PATH, HS_DIR, APP_SOCKET, WEB_GROUP, UPDATE_DIR,
                      PACKAGE_DIR, STATE_DIR, TOR_USER, TORRC_PATH, UNIT_APP, UNIT_FIREWALL,
                      UNIT_TOR, TIMER_UPDATE, TIMER_WATCHDOG, OPENRC_PERIODIC, Distro, Fatal,
                      Output, Services, chown_tree, ensure_dir, in_container, info, load_state, ok, run, save_state, warn,
-                     which, write_file, user_exists)
+                     selinux_enabled, which, write_file, user_exists)
 from .packages import Packages
 from .settings import Settings
 from .torctl import ControlError, TorControl
@@ -213,6 +213,7 @@ def _install_units(services: Services, tor_bin: str, auto_updates: bool,
         "TOR_SERVICE_TYPE": "notify" if notify else "simple",
         "TOR_NOTIFY_LINES": "NotifyAccess=main\nWatchdogSec=1min" if notify else "",
     }
+    values.update(host.selinux_unit_values())
     changed = False
     if services.kind == "systemd":
         for name in sorted(os.listdir(UNITS_SRC)):
@@ -363,7 +364,7 @@ def write_torrc(settings: Settings, services: Services, state: dict, tor_bin: st
     return changed
 
 
-def _wait_control(deadline: float) -> TorControl:
+def _wait_control(deadline: float, services: Services | None = None) -> TorControl:
     last = None
     while time.monotonic() < deadline:
         try:
@@ -371,7 +372,34 @@ def _wait_control(deadline: float) -> TorControl:
         except ControlError as exc:
             last = exc
             time.sleep(1)
-    raise Fatal("tor control socket did not come up: %s" % last)
+    raise Fatal("tor control socket did not come up: %s%s"
+                % (last, _tor_failure_detail(services) if services else ""))
+
+
+def _tor_failure_detail(services: Services) -> str:
+    """Why tor is not running, for the error message: its last log lines and,
+    with SELinux, the access denials that name it."""
+    out = []
+    if services.kind == "systemd" and which("journalctl"):
+        log = run(["journalctl", "-u", UNIT_TOR, "-n", "12", "--no-pager", "-o", "cat"],
+                  check=False).stdout.strip().splitlines()
+        if log:
+            out.append("tor's last log lines:\n      " + "\n      ".join(log[-12:]))
+    if selinux_enabled():
+        denials = []
+        if which("ausearch"):
+            text = run(["ausearch", "-m", "AVC,USER_AVC", "-ts", "recent"], check=False).stdout
+            denials = [l for l in text.splitlines() if "denied" in l and "tor" in l]
+        elif which("journalctl"):
+            text = run(["journalctl", "-k", "-n", "200", "--no-pager", "-o", "cat"],
+                       check=False).stdout
+            denials = [l for l in text.splitlines() if "avc:" in l and "denied" in l
+                       and "tor" in l]
+        if denials:
+            out.append("SELinux denied tor:\n      " + "\n      ".join(denials[-5:]))
+        else:
+            out.append("SELinux is enforcing; no recent denial names tor")
+    return ("\n    " + "\n    ".join(out)) if out else ""
 
 
 def _report_bootstrap(ctl: TorControl) -> None:
@@ -481,6 +509,13 @@ def preflight(settings: Settings, services: Services, state: dict, args=None) ->
                    if s["port"] not in ssh and s["port"] not in allowed] + \
             [dict(s, port=s["port"], comm="%s, UDP" % s["comm"])
              for s in host.public_udp_listeners(allowed_udp)]
+        # The stock resolver's LLMNR/mDNS listeners are switched off by
+        # hardening (they are never a service the operator meant to run).
+        stock = [s for s in exposed if host.stock_resolver_listener(s)]
+        exposed = [s for s in exposed if s not in stock]
+        if stock:
+            info("systemd-resolved listens on port(s) %s (LLMNR/mDNS); they will be switched off"
+                 % ", ".join(sorted({str(s["port"]) for s in stock})))
         if exposed:
             listing = "\n    - ".join("port %d (%s)" % (s["port"], s["comm"]) for s in exposed)
             raise Fatal("these services listen on public addresses:\n    - " + listing +
@@ -682,6 +717,7 @@ def install(args) -> int:
     had_identity = os.path.exists(os.path.join(HS_DIR, "hs_ed25519_secret_key"))
     host.selinux_setup(pk, state)
     tor.prepare_dirs()
+    host.selinux_relabel()          # directories created just now get their labels
     identity_changed = False
     if new_identity and new_identity["address"] != tor.onion_address():
         services.stop(UNIT_TOR if services.kind == "systemd" else "onionlab-tor")
@@ -745,11 +781,14 @@ def install(args) -> int:
     for attempt in range(1, rounds + 1):
         if restart:
             info("starting tor (first start downloads the network consensus; usually < 2 minutes)")
-            services.restart(tor_unit)
+            try:
+                services.restart(tor_unit)
+            except Fatal as exc:
+                raise Fatal("tor did not start: %s%s" % (exc, _tor_failure_detail(services)))
         start = time.monotonic()
         deadline = start + 600
         try:
-            with _wait_control(start + 60) as ctl:
+            with _wait_control(start + 60, services) as ctl:
                 address = _wait_address(deadline)
                 if restart:
                     watch = _bridge_watch(start) if bridge_lines else _report_bootstrap

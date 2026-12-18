@@ -783,5 +783,50 @@ class Delta2Tests(unittest.TestCase):
 
 
 
+class RealVmFedoraTests(unittest.TestCase):
+    """AUDIT-MIDAS-REALVM-FEDORA41: SELinux-enforcing Fedora, stock LLMNR."""
+
+    def render(self, selinux):
+        from unittest import mock
+        from onionlab_admin import install, common
+        with mock.patch.object(host, "selinux_enabled", return_value=selinux), \
+                mock.patch.object(host, "which", return_value="/usr/sbin/restorecon"):
+            values = {"TOR": "/usr/bin/tor", "PYTHON": "/usr/bin/python3", "NFT": "/usr/sbin/nft",
+                      "APP_NEED_FIREWALL": "", "TOR_SERVICE_TYPE": "notify",
+                      "TOR_NOTIFY_LINES": ""}
+            values.update(host.selinux_unit_values())
+            return (install._render("onionlab-tor.service", values),
+                    install._render("onionlab-app.service", values))
+
+    def test_tor_enters_its_selinux_domain(self):
+        tor_unit, app_unit = self.render(True)
+        self.assertIn("NoNewPrivileges=no", tor_unit)
+        self.assertNotIn("NoNewPrivileges=yes", tor_unit)
+        self.assertIn("ExecStartPre=+/usr/sbin/restorecon -R /run/onionlab-tor /var/lib/onionlab-tor",
+                      tor_unit)
+        self.assertIn("ExecStartPre=+/usr/sbin/restorecon -R /run/onionlab-app", app_unit)
+        self.assertIn("NoNewPrivileges=yes", app_unit)          # the app keeps it
+        import re
+        self.assertIsNone(re.search(r"@[A-Z_]+@", tor_unit + app_unit))   # no placeholders left
+
+    def test_without_selinux_nothing_changes(self):
+        tor_unit, app_unit = self.render(False)
+        self.assertIn("NoNewPrivileges=yes", tor_unit)
+        self.assertNotIn("restorecon", tor_unit + app_unit)
+
+    def test_selinux_rule_and_labels(self):
+        self.assertEqual(host.SELINUX_CIL.strip(),
+                         "(allow tor_t unconfined_service_t (unix_stream_socket (connectto)))")
+        labels = dict(host.SELINUX_CONTEXTS)
+        self.assertEqual(labels["/run/onionlab-app(/.*)?"], "tor_var_run_t")
+
+    def test_stock_resolver_listeners_recognised(self):
+        self.assertTrue(host.stock_resolver_listener({"port": 5355, "comm": "systemd-resolve"}))
+        self.assertTrue(host.stock_resolver_listener({"port": 5353, "comm": "systemd-resolve"}))
+        self.assertFalse(host.stock_resolver_listener({"port": 5355, "comm": "llmnrd"}))
+        self.assertFalse(host.stock_resolver_listener({"port": 53, "comm": "systemd-resolve"}))
+
+
+
 if __name__ == "__main__":
     unittest.main()
