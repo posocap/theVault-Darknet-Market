@@ -500,6 +500,7 @@ class SignInModeTests(DemoClient):
         (status, _h, page), _form = self.register()
         self.assertEqual(status, 200)
         self.assertIn("ssh-keygen -Y sign", page)
+        self.assertIn("site: this site (id ", page)        # names this installation
         status, headers, _ = self.confirm(page, "/register/confirm", "garbage")
         self.assertEqual(status, 400)
         status, headers, _ = self.confirm(page, "/register/confirm", self.sign(page))
@@ -637,6 +638,18 @@ class KeyVerifierTests(unittest.TestCase):
         self.assertEqual(a.fingerprint.replace(" ", ""), primary)
         with self.assertRaises(keys.KeyError_):
             keys.parse_public_key(self.gpg("--armor", "--export-secret-keys", "a@x").decode())
+        # A private key appended to the public one: refused, never stored.
+        public = self.gpg("--armor", "--export", "a@x").decode()
+        secret = self.gpg("--armor", "--export-secret-keys", "a@x").decode()
+        with self.assertRaises(keys.KeyError_):
+            keys.parse_public_key(public + "\n" + secret)
+        # Stored form: only the key packets, re-armored; it parses to the same key.
+        stored = keys.parse_public_key(public).text
+        self.assertNotIn("a@x", stored)
+        again = keys.parse_public_key(stored)
+        self.assertEqual(again.fingerprint, a.fingerprint)
+        self.assertTrue(keys.verify(again, self.gpg("-u", "a@x", "--clearsign",
+                                                    data=msg.encode()).decode(), msg, ""))
 
     def test_rfc8032_vector(self):
         from onionlab_app.auth import keys
@@ -645,6 +658,9 @@ class KeyVerifierTests(unittest.TestCase):
                             "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
         self.assertTrue(keys.ed25519_verify(pk, b"", sig))
         self.assertFalse(keys.ed25519_verify(pk, b"x", sig))
+        # Small-order public key (the identity point): would verify anything.
+        identity = (1).to_bytes(32, "little")
+        self.assertFalse(keys.ed25519_verify(identity, b"any", identity + bytes(32)))
 
 
 class CaptchaVarietyTests(unittest.TestCase):

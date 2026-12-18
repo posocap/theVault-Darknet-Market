@@ -329,13 +329,21 @@ def account_can_log_in(pw, conf: dict) -> bool:
 
     def values(key):
         return [v for line in conf.get(key, []) for v in line.split()]
+
+    def allowed(patterns, name):
+        # Err toward refusing: a matching "!pattern" fails the list (as in
+        # sshd's pattern lists), whatever else matches.
+        if any(p.startswith("!") and fnmatch.fnmatch(name, p[1:].partition("@")[0])
+               for p in patterns):
+            return False
+        return matches([p for p in patterns if not p.startswith("!")], name)
     if matches(values("denyusers"), pw.pw_name):
         return False
     if any(matches(values("denygroups"), g) for g in groups):
         return False
-    if values("allowusers") and not matches(values("allowusers"), pw.pw_name):
+    if values("allowusers") and not allowed(values("allowusers"), pw.pw_name):
         return False
-    if values("allowgroups") and not any(matches(values("allowgroups"), g) for g in groups):
+    if values("allowgroups") and not any(allowed(values("allowgroups"), g) for g in groups):
         return False
     return True
 
@@ -422,18 +430,19 @@ def login_keys(pw, conf: dict) -> list:
     return keys
 
 
-def user_conf(user: str, conf: dict) -> dict:
+def user_conf(user: str, conf: dict):
     """sshd's settings as they apply to ``user`` (Match blocks included),
-    from the address this install runs over (else localhost)."""
+    from the address this install runs over (else localhost). None when
+    sshd cannot say: callers must then not count this account (fail closed)."""
     binary = sshd_binary()
     if not binary:
-        return conf
+        return None
     conn = _ssh_connection()
     addr = conn[0] if conn else "127.0.0.1"
     proc = run([binary, "-T", "-C", "user=%s,host=localhost,addr=%s" % (user, addr)],
                check=False)
     if proc.returncode != 0:
-        return conf
+        return None
     out: dict = {}
     for line in proc.stdout.splitlines():
         key, _, value = line.partition(" ")
@@ -450,6 +459,8 @@ def admins_with_keys(conf: dict) -> list:
     found = []
     for pw in admin_users():
         c = user_conf(pw.pw_name, conf) if conf else conf
+        if c is None:
+            continue                    # sshd could not evaluate this account
         if any(v.lower() != "none" for v in c.get("authorizedkeyscommand", ["none"])):
             continue
         if account_can_log_in(pw, c) and login_keys(pw, c):
@@ -462,13 +473,17 @@ def admin_public_keys() -> list:
     bundles (the same people who could install by hand). Each account is
     judged by the settings sshd applies to IT (Match blocks included), the
     same way admins_with_keys() decides who may install."""
-    conf = sshd_effective() if sshd_binary() else {}
+    if not sshd_binary():
+        return []                       # nobody can log in with a key: no signers
+    conf = sshd_effective()
     keys = []
     for pw in admin_users():
-        c = user_conf(pw.pw_name, conf) if conf else conf
+        c = user_conf(pw.pw_name, conf)
+        if not c:
+            continue                    # sshd could not evaluate this account
         if any(v.lower() != "none" for v in c.get("authorizedkeyscommand", ["none"])):
             continue                    # keys we cannot see: never trusted as signers
-        if c and not account_can_log_in(pw, c):
+        if not account_can_log_in(pw, c):
             continue
         keys.extend(login_keys(pw, c))
     return list(dict.fromkeys(keys))

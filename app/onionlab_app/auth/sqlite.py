@@ -133,10 +133,21 @@ class SQLiteAuth:
             db.close()
         return None
 
-    def register(self, username: str, password: str, public_key: str | None = None):
+    def hash_new_password(self, password: str) -> str:
+        """Hash a password that precheck() accepted, so a site need not hold
+        it in plain text while the visitor signs (pass it to register())."""
+        with self._hash_slots:
+            return hash_password(password[:MAX_PASSWORD])
+
+    def register(self, username: str, password: str, public_key: str | None = None,
+                 password_hash: str | None = None):
         """Create an account with a password, a public key, or both
-        (the site decides which its sign-in needs)."""
-        error = self.precheck(username, password, bool(public_key))
+        (the site decides which its sign-in needs). ``password_hash`` is a
+        hash_new_password() result given instead of ``password``."""
+        if password_hash is not None and not password_hash.startswith("scrypt$"):
+            return "Internal error: unusable password hash."
+        error = self.precheck(username, password if password_hash is None else "x" * MIN_PASSWORD,
+                              bool(public_key))
         if error and error != "That username is taken.":
             return error
         username = self.normalize(username)
@@ -153,8 +164,8 @@ class SQLiteAuth:
                 return "Registration is closed."
         finally:
             db.close()
-        pw_hash = ""                       # key-only account: no password at all
-        if password:
+        pw_hash = password_hash or ""      # "": key-only account, no password at all
+        if password and not password_hash:
             with self._hash_slots:
                 pw_hash = hash_password(password)
         db = self._connect()

@@ -93,8 +93,10 @@ def _config_key_dir(repo: str, value: str) -> str:
                     % value)
     root = os.path.realpath(repo)
     path = os.path.normpath(os.path.join(root, value))
-    if not path.startswith(root + os.sep):
-        raise Fatal("[tor] identity %r points outside the repository" % value)
+    keys = os.path.join(root, "identity")
+    if not path.startswith(keys + os.sep):
+        raise Fatal("[tor] identity %r must be a folder inside identity/ (such as "
+                    "identity/<address>.onion): it is deleted after installing" % value)
     probe = root
     for part in os.path.relpath(path, root).split(os.sep):
         probe = os.path.join(probe, part)
@@ -103,9 +105,10 @@ def _config_key_dir(repo: str, value: str) -> str:
     return path
 
 
-def _remove_key_copies(repo: str, key_dir: str) -> None:
+def _remove_key_copies(repo: str, key_dir: str) -> bool:
     """Delete the installed key folder and every other key folder that came
-    along in the repository's identity/ directory; say so if it fails."""
+    along in the repository's identity/ directory; say so if it fails.
+    Returns True if ``key_dir`` is gone."""
     targets = [key_dir]
     keys = os.path.join(os.path.realpath(repo), "identity")
     if os.path.isdir(keys) and not os.path.islink(keys):
@@ -123,6 +126,7 @@ def _remove_key_copies(repo: str, key_dir: str) -> None:
         else:
             info("removed the copy of an address key from %s (keep your original offline)"
                  % os.path.relpath(path, repo))
+    return not os.path.lexists(key_dir)
 
 
 def _copy_tree(src: str, dst: str) -> None:
@@ -806,8 +810,10 @@ def install(args) -> int:
         # The key now lives where tor keeps it; a second copy on this server
         # would only be another place to steal it from. The original stays
         # on the operator's computer.
-        state["identity_removed"] = {"path": configured, "address": new_identity["address"]}
-        _remove_key_copies(repo, key_dir)
+        if _remove_key_copies(repo, key_dir):
+            # Recorded only once the folder is really gone.
+            state["identity_removed"] = {"path": configured,
+                                         "address": new_identity["address"]}
     state.update({"install_complete": True, "version": __version__,
                   "init": services.kind, "family": distro.family})
     save_state(state)

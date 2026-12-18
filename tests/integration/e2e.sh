@@ -149,13 +149,22 @@ onionlab client-auth remove ci --yes >/dev/null
 stop_client_tor
 
 step "watchdog heals a dead app and a dead tor"
+# A scheduled watchdog run may hold the repair lock at that moment (repairs
+# are then postponed, by design): retry for up to a minute.
+heal_until_active() {
+  n=0
+  while [ $n -lt 12 ]; do
+    onionlab check --heal --quiet || true
+    systemctl is-active --quiet "$1" && return 0
+    n=$((n + 1)); sleep 5
+  done
+  return 1
+}
 systemctl kill -s KILL onionlab-app; sleep 1
 systemctl stop onionlab-app
-onionlab check --heal --quiet || true
-systemctl is-active --quiet onionlab-app && pass "app restarted" || fail "app not healed"
+heal_until_active onionlab-app && pass "app restarted" || fail "app not healed"
 systemctl stop onionlab-tor
-onionlab check --heal --quiet || true
-systemctl is-active --quiet onionlab-tor && pass "tor restarted" || fail "tor not healed"
+heal_until_active onionlab-tor && pass "tor restarted" || fail "tor not healed"
 i=0; until onionlab status -q >/dev/null 2>&1; do i=$((i+1)); [ $i -lt 120 ] || fail "not healthy after heal"; sleep 3; done
 pass "healthy again after heal"
 

@@ -36,6 +36,8 @@ LOGIN_MODES = ("password", "key", "both", "either")
 USERNAME_MODES = ("custom", "suggested", "assigned")
 CHALLENGE_TTL = 600
 MAX_CHALLENGES = 20000
+MAX_REGISTRATIONS = 2000      # pending key registrations (each holds a public key)
+MAX_VERIFYING = 2             # signature checks running at once
 NAME_TTL = 3600
 
 
@@ -63,7 +65,8 @@ def settings(ctx) -> tuple:
 class Challenges:
     """Pending signature challenges: in memory, single use, bounded, expiring."""
 
-    def __init__(self):
+    def __init__(self, limit: int = MAX_CHALLENGES):
+        self.limit = limit
         self._items: "collections.OrderedDict[str, dict]" = collections.OrderedDict()
         self._lock = threading.Lock()
 
@@ -75,7 +78,7 @@ class Challenges:
             self._items[cid] = entry
             while self._items:
                 first = next(iter(self._items.values()))
-                if first["expires"] > now and len(self._items) <= MAX_CHALLENGES:
+                if first["expires"] > now and len(self._items) <= self.limit:
                     break
                 self._items.popitem(last=False)
         return cid
@@ -106,8 +109,15 @@ def create_app(ctx):
     except (OSError, ValueError) as exc:
         raise SiteConfigError("[auth] %s" % exc)
     challenges = Challenges()
+    registrations = Challenges(MAX_REGISTRATIONS)
+    verifying = threading.BoundedSemaphore(MAX_VERIFYING)
+    # A key nobody holds: unknown usernames are checked against it, so they
+    # take as long as real ones (no enumeration by timing).
+    dummy_key = keymod.parse_public_key(
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG/dXSeuIfBmWpU8GyC1LH3ln31l3T/KbHsYJQpRRGgS")
     secret = hmac.new(ctx.csrf.secret, b"demo-site", hashlib.sha256).digest()
     namespace = derive_token(secret, "sign-namespace", 10)    # ssh-keygen -n
+    site_id = derive_token(secret, "site-id", 12)             # named in every challenge
     captcha_failed = getattr(ctx.captcha, "failure_message",
                              "The check below the form was not solved. Please try again.")
 
@@ -224,12 +234,25 @@ def create_app(ctx):
                       action="/register/confirm" if entry["purpose"] == "register"
                       else "/login/confirm")
 
-    def new_challenge(purpose: str, username: str, **extra):
-        message = "%s %s\nuser: %s\ncode: %s\nissued: %s UTC\n" % (
-            ctx.title, "registration" if purpose == "register" else "sign-in", username,
-            secrets.token_urlsafe(18), time.strftime("%Y-%m-%d %H:%M", time.gmtime()))
+    def site_name(req) -> str:
+        """The onion address the visitor typed (shown, so a signer can see a
+        challenge was not relayed from another site), plus this install's ID."""
+        host = req.environ.get("HTTP_HOST", "").split(":")[0].lower()
+        if not (host.endswith(".onion") and len(host) == 62 and host[:56].isalnum()):
+            host = "this site"
+        return "%s (id %s)" % (host, site_id)
+
+    def new_challenge(req, purpose: str, username: str, **extra):
+        message = "%s %s\nsite: %s\nuser: %s\ncode: %s\nissued: %s UTC\n" % (
+            ctx.title, "registration" if purpose == "register" else "sign-in", site_name(req),
+            username, secrets.token_urlsafe(18), time.strftime("%Y-%m-%d %H:%M", time.gmtime()))
         entry = dict(purpose=purpose, username=username, message=message, **extra)
-        return challenges.add(**entry), entry
+        store = registrations if purpose == "register" else challenges
+        return store.add(**entry), entry
+
+    def check_signature(key, signature: str, message: str) -> bool:
+        with verifying:                   # bounded CPU for unauthenticated work
+            return keymod.verify(key, signature, message, namespace)
 
     # --------------------------------------------------------------- pages
     def home(req):
@@ -272,9 +295,13 @@ def create_app(ctx):
             error = precheck(username, password, True) if precheck else None
             if error:
                 return register_form(req, error, 400, typed, public_key)
+            # Hash now: the plain password is not kept while they sign.
+            hasher = getattr(ctx.auth, "hash_new_password", None)
+            secret_pw = {"password_hash": hasher(password)} if (password and hasher) \
+                else {"password": password}
             # Prove the key is theirs before the account exists.
-            cid, entry = new_challenge("register", username, password=password,
-                                       public_key=parsed.text)
+            cid, entry = new_challenge(req, "register", username, public_key=parsed.text,
+                                       **secret_pw)
             return challenge_page(req, cid, entry)
         error = ctx.auth.register(username, password)
         if error:
@@ -286,20 +313,25 @@ def create_app(ctx):
         cid = form.get("challenge_id", "")
         if not ctx.csrf.valid(req):
             return register_form(req, "Your form expired. Please try again.", 400)
-        entry = challenges.peek(cid)
+        entry = registrations.peek(cid)
         if entry is None or entry["purpose"] != "register":
             return register_form(req, "That confirmation expired. Please start again.", 400)
         key = keymod.parse_public_key(entry["public_key"])
-        if not keymod.verify(key, form.get("signature", ""), entry["message"], namespace):
+        if not check_signature(key, form.get("signature", ""), entry["message"]):
             entry["tries"] = entry.get("tries", 0) + 1
             if entry["tries"] >= 5:
-                challenges.take(cid)
+                registrations.take(cid)
                 return register_form(req, "Too many wrong signatures. Please start again.", 400)
             return challenge_page(req, cid, entry, "That signature does not match the key and "
                                   "text shown. Sign the exact text and paste the whole output.",
                                   400)
-        challenges.take(cid)
-        error = ctx.auth.register(entry["username"], entry["password"], entry["public_key"])
+        if registrations.take(cid) is None:          # a concurrent confirm got it first
+            return register_form(req, "That confirmation expired. Please start again.", 400)
+        if "password_hash" in entry:
+            error = ctx.auth.register(entry["username"], "", entry["public_key"],
+                                      password_hash=entry["password_hash"])
+        else:
+            error = ctx.auth.register(entry["username"], entry["password"], entry["public_key"])
         if error:
             return register_form(req, error, 400)
         found = ctx.auth.key_for(entry["username"])
@@ -327,7 +359,7 @@ def create_app(ctx):
             if password_user is None:
                 return login_form(req, "Invalid username or password.", 400, username)
         # A challenge is issued for any name, so it does not reveal which exist.
-        cid, entry = new_challenge("login", username.strip().lower(),
+        cid, entry = new_challenge(req, "login", username.strip().lower(),
                                    password_user=password_user)
         return challenge_page(req, cid, entry)
 
@@ -347,12 +379,14 @@ def create_app(ctx):
         if found is not None:
             user, key_text = found
             try:
-                ok = keymod.verify(keymod.parse_public_key(key_text), form.get("signature", ""),
-                                   entry["message"], namespace)
+                ok = check_signature(keymod.parse_public_key(key_text),
+                                     form.get("signature", ""), entry["message"])
             except keymod.KeyError_:
                 ok = False
             if entry.get("password_user") is not None and entry["password_user"].id != user.id:
                 ok = False
+        else:
+            check_signature(dummy_key, form.get("signature", ""), entry["message"])
         ctx.auth.record_attempt(username, ok)
         if not ok:
             return login_form(req, "Sign-in failed: wrong username, no key on this account, or "

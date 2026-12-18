@@ -530,3 +530,19 @@ and reports them in `status` (a VM gets the full sandbox).
 | update failover exposure | an update client that cannot be stopped sets a flag: no further client starts (its guard is never rewritten) and failover aborts; failover also covers a download failing after bootstrap; spares are marked bad only when tor ran but could not get through |
 | key-copy deletion | `[tor] identity` must be a relative folder inside the repository, no symlinks on the way; every key folder in the copy's `identity/` is deleted and a failed deletion is reported; a missing folder is an error unless it is the one an earlier install removed (recorded, kept across non-purge uninstall) |
 | low | rsync instructions add `--delete` and exclude `.env.*`; a future-dated bundle is refused and the recorded time is never later than now (§9) |
+
+## 12. Key sign-in audit and delta3 resolution (AUDIT-MIDAS-KEYSIGNIN-7718017, AUDIT-MIDAS-DELTA3-e905e01)
+
+| finding | resolution |
+|---|---|
+| MEDIUM-HIGH private key appended to a public block was stored | "PRIVATE" anywhere in the paste is refused before parsing; OpenPGP keys are stored as freshly armored key packets only (primary + signing subkeys), nothing else from the paste; unit-tested with GnuPG exports |
+| small-order Ed25519 keys/R | small-order points refused in keys and in every signature's R; unit-tested with the identity point |
+| cross-site relay | every challenge names the onion address the visitor typed and a per-install site ID; SSH signatures also carry the per-install namespace |
+| unauthenticated CPU/memory | at most 16 signing subkeys; the signature's issuer selects the one key tried; at most 2 verifications at once; pending registrations capped at 2000 and hold a scrypt hash, never the plain password |
+| enumeration timing | unknown usernames are verified against a key nobody holds |
+| accepted (low) | key expiry/revocation not consulted and one key may serve several accounts (the registered key is the credential; to retire it, change it); an assigned username offer is reusable for 1 h and can be re-drawn (it only names a free account) |
+| AllowUsers negation (Python) | a matching `!pattern` fails an allow list |
+| sshd evaluation failure / sshd absent | fail closed: no admin counts and no key signs a bundle |
+| stuck update client across runs | recorded on disk; each run stops and confirms the old client is gone before rewriting the guard, else refuses |
+| key folder containment | `[tor] identity` must be inside `identity/`; the removal is recorded only after the folder is verifiably gone |
+| accepted | Match Host is evaluated as localhost (sshd's reverse lookup of the admin is unknowable offline); `--identity` paths outside the repository are not deleted by design |

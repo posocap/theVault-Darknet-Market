@@ -30,6 +30,7 @@ from dataclasses import dataclass
 
 MAX_KEY_TEXT = 64 * 1024
 MAX_SIG_TEXT = 16 * 1024
+MAX_SUBKEYS = 16           # signing-capable keys kept from one OpenPGP block
 MIN_RSA_BITS = 2048
 MAX_RSA_BITS = 8192
 
@@ -101,12 +102,21 @@ _BASE_Y = 4 * pow(5, _P - 2, _P) % _P
 _BASE = _decompress(_BASE_Y.to_bytes(32, "little"))
 
 
+def _small_order(point) -> bool:
+    """True for the 8 points of small order: as a public key one of them
+    lets anyone 'sign' anything (the identity point verifies every message)."""
+    p = point
+    for _ in range(3):
+        p = _edwards_add(p, p)
+    return p[0] % _P == 0 and (p[1] - p[2]) % _P == 0
+
+
 def ed25519_verify(public: bytes, message: bytes, signature: bytes) -> bool:
     if len(public) != 32 or len(signature) != 64:
         return False
     a = _decompress(public)
     r = _decompress(signature[:32])
-    if a is None or r is None:
+    if a is None or r is None or _small_order(a) or _small_order(r):
         return False
     s = int.from_bytes(signature[32:], "little")
     if s >= _L:
@@ -173,12 +183,15 @@ def parse_public_key(text: str) -> PublicKey:
         raise KeyError_("Paste your public key.")
     if len(text) > MAX_KEY_TEXT:
         raise KeyError_("That key is too large.")
+    if "PRIVATE" in text.upper():
+        # Anywhere in the paste: a private key appended to a public one must
+        # never be stored (or even parsed).
+        raise KeyError_("That contains a PRIVATE key. Never paste it anywhere; paste only the "
+                        "public key.")
     if "-----BEGIN PGP PUBLIC KEY BLOCK-----" in text:
         return _openpgp_public(text)
     if text.startswith(("ssh-ed25519 ", "ssh-rsa ")):
         return _ssh_public(text)
-    if "PRIVATE KEY" in text:
-        raise KeyError_("That is a PRIVATE key. Never paste it anywhere; paste the public key.")
     raise KeyError_("Paste an OpenPGP public key block (gpg --armor --export) or an SSH "
                     "public key line (ssh-ed25519 ... or ssh-rsa ...).")
 
@@ -214,7 +227,7 @@ def _ssh_key_blob(blob: bytes) -> SubKey:
     algo, pos = _ssh_string(blob, 0)
     if algo == b"ssh-ed25519":
         public, pos = _ssh_string(blob, pos)
-        if len(public) != 32 or _decompress(public) is None:
+        if len(public) != 32 or _decompress(public) is None or _small_order(_decompress(public)):
             raise KeyError_("This SSH key is malformed.")
         material = (public,)
         name = "ed25519"
@@ -382,34 +395,67 @@ def _openpgp_key(body: bytes):
         point, _pos = _mpi(body, 7 + oid_len)
         if oid != _ED25519_OID or len(point) != 33 or point[0] != 0x40:
             return None
-        if _decompress(point[1:]) is None:
+        if _decompress(point[1:]) is None or _small_order(_decompress(point[1:])):
             raise KeyError_("This OpenPGP key is malformed.")
         return SubKey("ed25519", (point[1:],), fp[-8:], fp)
     if algo == 27:                                 # Ed25519 (RFC 9580 encoding)
         point = body[6:38]
-        if len(point) != 32 or _decompress(point) is None:
+        if len(point) != 32 or _decompress(point) is None or _small_order(_decompress(point)):
             raise KeyError_("This OpenPGP key is malformed.")
         return SubKey("ed25519", (point,), fp[-8:], fp)
     return None                                     # encryption-only (ECDH, ElGamal...)
 
 
+def _armor(data: bytes) -> str:
+    """ASCII armor (RFC 9580 section 6) for a public key block."""
+    crc = 0xB704CE
+    for byte in data:
+        crc ^= byte << 16
+        for _ in range(8):
+            crc <<= 1
+            if crc & 0x1000000:
+                crc ^= 0x1864CFB
+    body = base64.b64encode(data).decode()
+    lines = [body[i:i + 64] for i in range(0, len(body), 64)]
+    return "\n".join(["-----BEGIN PGP PUBLIC KEY BLOCK-----", ""] + lines
+                     + ["=" + base64.b64encode((crc & 0xFFFFFF).to_bytes(3, "big")).decode(),
+                        "-----END PGP PUBLIC KEY BLOCK-----"])
+
+
+def _new_packet(tag: int, body: bytes) -> bytes:
+    n = len(body)
+    if n < 192:
+        length = bytes((n,))
+    elif n < 8384:
+        length = bytes((((n - 192) >> 8) + 192, (n - 192) & 0xFF))
+    else:
+        length = b"\xff" + struct.pack(">I", n)
+    return bytes((0xC0 | tag,)) + length + body
+
+
 def _openpgp_public(text: str) -> PublicKey:
+    if text.count("-----BEGIN PGP") != 1:
+        raise KeyError_("Paste exactly one OpenPGP public key block and nothing else.")
     try:
         data = _dearmor(text, "PUBLIC KEY BLOCK")
-        keys, primary_seen = [], False
+        keys, primary_seen, kept = [], False, []
         for tag, body in _packets(data):
             if tag == 6:
                 if primary_seen:
                     raise KeyError_("Paste exactly one public key, not several.")
                 primary_seen = True
                 primary_fp = hashlib.sha1(b"\x99" + struct.pack(">H", len(body)) + body).digest()
+                kept.append(_new_packet(6, body))
                 sub = _openpgp_key(body)
                 if sub:
                     keys.append(sub)
             elif tag == 14 and primary_seen:
                 sub = _openpgp_key(body)
                 if sub:
+                    if len(keys) >= MAX_SUBKEYS:
+                        raise KeyError_("This key has too many subkeys.")
                     keys.append(sub)
+                    kept.append(_new_packet(14, body))
             elif tag == 5 or tag == 7:
                 raise KeyError_("That is a PRIVATE key. Never paste it anywhere; paste the "
                                 "public key (gpg --armor --export).")
@@ -426,7 +472,9 @@ def _openpgp_public(text: str) -> PublicKey:
         raise KeyError_("This key cannot make signatures that the site can check (Ed25519 or "
                         "RSA signing keys are accepted).")
     fingerprint = " ".join(primary_fp.hex().upper()[i:i + 4] for i in range(0, 40, 4))
-    return PublicKey("openpgp", tuple(keys), text.strip(), fingerprint)
+    # Stored: only the key packets, freshly armored. Nothing else from the
+    # paste (user IDs, signatures, comments, anything appended) is kept.
+    return PublicKey("openpgp", tuple(keys), _armor(b"".join(kept)), fingerprint)
 
 
 def _clearsigned(text: str):
@@ -449,6 +497,30 @@ def _clearsigned(text: str):
 def _canonical_text(text: str) -> bytes:
     """Text-mode signature input: trailing whitespace off, CRLF endings."""
     return "\r\n".join(l.rstrip(" \t\r") for l in text.split("\n")).encode()
+
+
+def _issuers(subpackets: bytes) -> set:
+    """Issuer key IDs (type 16) and fingerprints (type 33, v4) named in a
+    signature's subpackets."""
+    found, pos = set(), 0
+    while pos < len(subpackets):
+        first = subpackets[pos]
+        if first < 192:
+            length, pos = first, pos + 1
+        elif first < 255:
+            length, pos = ((first - 192) << 8) + subpackets[pos + 1] + 192, pos + 2
+        else:
+            length, pos = struct.unpack(">I", subpackets[pos + 1:pos + 5])[0], pos + 5
+        body = subpackets[pos:pos + length]
+        pos += length
+        if not body:
+            continue
+        kind = body[0] & 0x7F
+        if kind == 16 and len(body) == 9:
+            found.add(body[1:])
+        elif kind == 33 and len(body) == 22 and body[1] == 4:
+            found.add(body[2:])
+    return found
 
 
 def _openpgp_verify(key: PublicKey, text: str, message: str) -> bool:
@@ -479,6 +551,10 @@ def _openpgp_verify(key: PublicKey, text: str, message: str) -> bool:
     left16 = sig[pos:pos + 2]
     pos += 2
     trailer = sig[:6 + hashed_len] + b"\x04\xff" + struct.pack(">I", 6 + hashed_len)
+    issuers = _issuers(hashed) | _issuers(sig[6 + hashed_len + 2:6 + hashed_len + 2 + unhashed_len])
+    candidates_keys = [k for k in key.keys if k.key_id in issuers or k.fingerprint in issuers]
+    if not candidates_keys:
+        return False                    # signed by a key this account does not have
     if pub_algo in (1, 3):
         value, pos = _mpi(sig, pos)
         material = int.from_bytes(value, "big")
@@ -503,7 +579,7 @@ def _openpgp_verify(key: PublicKey, text: str, message: str) -> bool:
         digest = hashlib.new(digest_name, data + trailer).digest()
         if digest[:2] != left16:
             continue
-        for sub in key.keys:                        # any signing key of this block
+        for sub in candidates_keys:                 # the key the signature names
             if sub.algo != algo:
                 continue
             if algo == "rsa":

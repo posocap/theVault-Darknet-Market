@@ -38,6 +38,7 @@ DATA_DIR = UPDATE_DIR + "/data"
 TORRC = UPDATE_DIR + "/torrc"
 CONTROL = UPDATE_DIR + "/control"
 COOKIE = UPDATE_DIR + "/control.cookie"
+STUCK_MARK = UPDATE_DIR + "/stuck"     # an update client could not be stopped
 UNIT = "onionlab-update-tor"
 GUARD_TABLE = "onionlab_update_guard"
 BOOTSTRAP_TIMEOUT = 600
@@ -55,7 +56,8 @@ class BootstrapFailed(Fatal):
 
 # Set when an update tor client could not be stopped: its ports stay
 # guarded, and no other client may start (starting one re-writes the guard,
-# which would expose the live one).
+# which would expose the live one). Also recorded on disk (STUCK_MARK), so a
+# later run first stops the old client and confirms it is gone.
 _STUCK = False
 
 
@@ -93,7 +95,7 @@ def _allowed_uids() -> list:
 
 def guard_ports(ports: list) -> None:
     """Only root (and apt's download user) may use the update proxy."""
-    if _STUCK:
+    if _STUCK or os.path.lexists(STUCK_MARK):
         raise Fatal("a previous update tor client could not be stopped; not starting another "
                     "(its proxy stays restricted to root)")
     nft = which("nft")
@@ -109,10 +111,45 @@ def guard_ports(ports: list) -> None:
         raise Fatal("could not restrict the update proxy to root; not updating")
 
 
+def _old_client_gone(use_unit: bool) -> bool:
+    """Stop any update tor client left from an earlier run; True once none runs."""
+    if use_unit:
+        run(["systemctl", "stop", UNIT + ".service"], check=False)
+        run(["systemctl", "reset-failed", UNIT + ".service"], check=False)
+        if run(["systemctl", "is-active", "--quiet", UNIT + ".service"],
+               check=False).returncode == 0:
+            return False
+    pgrep = which("pgrep")
+    if pgrep:
+        def left():
+            return run([pgrep, "-u", UPDATE_USER, "-f", TORRC], check=False).returncode == 0
+        if left():
+            run(["pkill", "-u", UPDATE_USER, "-f", TORRC], check=False)
+            for _ in range(30):
+                if not left():
+                    break
+                time.sleep(1)
+            else:
+                run(["pkill", "-KILL", "-u", UPDATE_USER, "-f", TORRC], check=False)
+                time.sleep(2)
+        if left():
+            return False
+    return True
+
+
 def unguard() -> None:
     nft = which("nft")
     if nft:
         run([nft, "delete", "table", "inet", GUARD_TABLE], check=False)
+
+
+def _mark_stuck() -> None:
+    global _STUCK
+    _STUCK = True
+    try:
+        write_file(STUCK_MARK, "1\n", 0o600)
+    except (OSError, Fatal):
+        pass
 
 
 def _port(value: str) -> int:
@@ -148,13 +185,19 @@ def tor_proxy(tor_bin: str, bridge_lines: list, systemd: bool = True,
     for stale in (CONTROL, COOKIE):
         if os.path.lexists(stale):
             os.unlink(stale)
-    guard_ports([socks, http])
     proc = None
-    use_unit = systemd and which("systemd-run")
+    use_unit = bool(systemd and which("systemd-run"))
+    # Any client from an earlier run must be gone BEFORE the guard is
+    # rewritten: rewriting it would expose that client's proxy.
+    if not _old_client_gone(use_unit):
+        _mark_stuck()
+        raise Fatal("an update tor client from an earlier run is still running and could not be "
+                    "stopped; its proxy stays restricted to root; not updating")
+    if os.path.lexists(STUCK_MARK) and not _STUCK:
+        os.unlink(STUCK_MARK)            # that client is gone now
+    guard_ports([socks, http])
     try:
         if use_unit:
-            run(["systemctl", "stop", UNIT + ".service"], check=False)
-            run(["systemctl", "reset-failed", UNIT + ".service"], check=False)
             run(["systemd-run", "--quiet", "--collect", "--unit", UNIT,
                  "-p", "User=" + UPDATE_USER, "-p", "Group=" + UPDATE_USER,
                  "-p", "NoNewPrivileges=yes", "-p", "PrivateTmp=yes", "-p", "ProtectHome=yes",
@@ -217,6 +260,5 @@ def tor_proxy(tor_bin: str, bridge_lines: list, systemd: bool = True,
             unguard()                  # only once tor is really gone
         else:
             # Never expose a live proxy: keep the restriction in place.
-            global _STUCK
-            _STUCK = True
+            _mark_stuck()
             warn("the update tor client did not stop; its ports stay restricted to root")

@@ -709,6 +709,24 @@ class Delta2Tests(unittest.TestCase):
                 with mock.patch.object(host, "user_conf", return_value=command):
                     self.assertEqual(host.admin_public_keys(), [])
 
+    def test_allow_negation_and_fail_closed(self):
+        from unittest import mock
+        base = {"authorizedkeysfile": [".ssh/authorized_keys"], "strictmodes": ["yes"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            pw = self._home(tmp)
+            with mock.patch.object(host, "_user_groups", return_value=[]), \
+                    mock.patch.object(host, "_locked", return_value=False):
+                self.assertFalse(host.account_can_log_in(pw, dict(base, allowusers=["!admin *"])))
+                self.assertTrue(host.account_can_log_in(pw, dict(base, allowusers=["!bob *"])))
+            with mock.patch.object(host, "admin_users", return_value=[pw]):
+                with mock.patch.object(host, "sshd_binary", return_value=None):
+                    self.assertEqual(host.admin_public_keys(), [])     # no sshd: no signers
+                with mock.patch.object(host, "sshd_binary", return_value="/usr/sbin/sshd"), \
+                        mock.patch.object(host, "sshd_effective", return_value=base), \
+                        mock.patch.object(host, "user_conf", return_value=None):
+                    self.assertEqual(host.admin_public_keys(), [])     # sshd cannot say
+                    self.assertEqual(host.admins_with_keys(base), [])
+
     def test_upload_count_per_directory(self):
         import time as _t
         from unittest import mock
@@ -736,7 +754,7 @@ class Delta2Tests(unittest.TestCase):
             os.makedirs(os.path.join(repo, "identity", "x.onion"))
             self.assertEqual(install._config_key_dir(repo, "identity/x.onion"),
                              os.path.join(os.path.realpath(repo), "identity", "x.onion"))
-            for bad in ("/etc", ".", "./", "..", "../x", "identity/../../x"):
+            for bad in ("/etc", ".", "./", "..", "../x", "identity/../../x", "site", "identity"):
                 with self.assertRaises(Fatal):
                     install._config_key_dir(repo, bad)
             os.symlink("/tmp", os.path.join(repo, "identity", "link"))
@@ -750,7 +768,8 @@ class Delta2Tests(unittest.TestCase):
                 os.makedirs(os.path.join(repo, "identity", name))
                 write(os.path.join(repo, "identity", name, "hs_ed25519_secret_key"), "k")
             os.makedirs(os.path.join(repo, "identity", "notes"))
-            install._remove_key_copies(repo, os.path.join(repo, "identity", "a.onion"))
+            self.assertTrue(install._remove_key_copies(repo, os.path.join(repo, "identity",
+                                                                          "a.onion")))
             self.assertEqual(os.listdir(os.path.join(repo, "identity")), ["notes"])
 
     def test_no_second_update_client_while_one_is_stuck(self):
