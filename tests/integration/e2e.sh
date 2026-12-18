@@ -26,9 +26,9 @@ stop_client_tor() {
   [ -f "$CLIENT_DIR/pid" ] && kill "$(cat "$CLIENT_DIR/pid")" 2>/dev/null || true
   sleep 1; rm -rf "$CLIENT_DIR/pid"
 }
-fetch() {        # fetch $1 through the client tor; retries cover descriptor propagation
+fetch() {        # fetch $1 through the client tor; retries ($2, default 6) cover descriptor propagation
   n=0
-  while [ $n -lt 6 ]; do
+  while [ $n -lt "${2:-6}" ]; do
     if curl -sS --max-time 90 --socks5-hostname 127.0.0.1:39050 -o /tmp/page -w '%{http_code}' "$1" \
         > /tmp/code 2>/tmp/curlerr && [ "$(cat /tmp/code)" = 200 ]; then return 0; fi
     n=$((n + 1)); sleep 10
@@ -180,7 +180,9 @@ NEW=$(cat /tmp/newid/hs/hostname)
 onionlab identity import /tmp/newid/hs --yes > /tmp/imp.out 2>&1 || { cat /tmp/imp.out; fail "import"; }
 [ "$(onionlab address)" = "http://$NEW" ] || fail "address not switched"
 client_tor ""
-fetch "http://$NEW/" || { cat /tmp/curlerr; fail "imported identity not reachable"; }
+# A brand-new address: its descriptor may take several minutes to reach the
+# directories a client asks (more over bridges), so allow ~15 minutes.
+fetch "http://$NEW/" 30 || { cat /tmp/curlerr; fail "imported identity not reachable"; }
 pass "imported identity published and reachable: $NEW"
 stop_client_tor
 onionlab identity import /tmp/id-orig --yes >/dev/null || fail "re-import original"
