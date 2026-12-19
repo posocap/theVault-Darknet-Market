@@ -545,7 +545,8 @@ def harden_sshd(services: Services, state: dict) -> None:
              "PermitRootLogin %s" % (_first(conf, "permitrootlogin").lower()
                                      if _first(conf, "permitrootlogin").lower() in
                                      ("no", "forced-commands-only") else "prohibit-password"),
-             "X11Forwarding no", "MaxAuthTries 4", "LoginGraceTime 30"]
+             "X11Forwarding no", "AllowTcpForwarding no", "AllowAgentForwarding no",
+             "MaxAuthTries 4", "LoginGraceTime 30"]
     pq = pq_kex_supported()
     # '^' moves these to the front of sshd's default list: PQ is preferred,
     # classical exchanges remain for old clients (no lockouts).
@@ -791,10 +792,10 @@ def render_firewall(ssh: set, allowed: list) -> str:
         "    ct state established,related accept",
         "    ct state invalid drop",
         "    iifname \"lo\" accept",
+        # Functional ICMP only (PMTU, errors, IPv6 neighbour discovery); the
+        # host does NOT answer ping (no echo-request accept -> policy drop).
         "    meta l4proto icmp icmp type { %s } accept" % ICMP4_TYPES,
-        "    icmp type echo-request limit rate 5/second accept",
         "    meta l4proto ipv6-icmp icmpv6 type { %s } accept" % ICMP6_TYPES,
-        "    icmpv6 type echo-request limit rate 5/second accept",
         "    # DHCP replies are not conntrack-related to the broadcast request:",
         "    # without these a DHCP-configured VPS loses its address on renewal.",
         "    udp sport 67 udp dport 68 accept",

@@ -101,6 +101,13 @@ class SQLiteAuth:
                 db.execute("ALTER TABLE users ADD COLUMN pubkey TEXT")
         finally:
             db.close()
+        # The account database holds password hashes: owner-only, matching
+        # csrf.key/captcha-style.key (do not rely on the directory mode alone).
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.chmod(self.path + suffix, 0o600)
+            except OSError:
+                pass
 
     def _connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(self.path, timeout=10, isolation_level=None)

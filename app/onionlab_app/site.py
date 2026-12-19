@@ -212,8 +212,13 @@ def create_app(ctx):
             fields += password_fields(True, login_mode == "either")
         if login_mode in ("key", "both", "either"):
             fields += key_field(login_mode == "either", public_key)
+        cap = ctx.captcha.challenge()
+        # The captcha image submits the form, so the button is only needed
+        # when there is no captcha (provider = none).
+        submit = Markup("") if str(cap).strip() else \
+            Markup('<button type="submit">Create account</button>')
         return render(req, "Create account", "register.html", status, error=error_html(error),
-                      fields=Markup(fields), captcha=ctx.captcha.challenge())
+                      fields=Markup(fields), captcha=cap, submit=submit)
 
     def login_form(req, error="", status=200, username=""):
         fields = username_field(username, False)
@@ -223,8 +228,11 @@ def create_app(ctx):
                 "both": "After your password you will sign a short text with your key.",
                 "either": "Without a password you will sign a short text with your key next.",
                 }.get(login_mode, "")
+        cap = ctx.captcha.challenge()
+        submit = Markup("") if str(cap).strip() else \
+            Markup('<button type="submit">Sign in</button>')
         return render(req, "Sign in", "login.html", status, error=error_html(error),
-                      fields=Markup(fields), note=note, captcha=ctx.captcha.challenge())
+                      fields=Markup(fields), note=note, captcha=cap, submit=submit)
 
     def challenge_page(req, cid: str, entry: dict, error="", status=200):
         heading = "Confirm your key" if entry["purpose"] == "register" else "Sign in with your key"
